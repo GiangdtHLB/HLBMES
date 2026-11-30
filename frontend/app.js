@@ -661,10 +661,17 @@ VIEWS.dashboard = async function () {
       <span style="width:9px;height:9px;border-radius:2px;background:${EXPIRY_COLOR[s]};display:inline-block"></span>
       ${EXPIRY_STATUS_LABEL[s]}</span>`).join("");
 
+  // So sánh "trong tháng này" với "tháng trước" (yêu cầu người dùng 2026-11-30) — mũi tên màu
+  // xanh/đỏ/xám theo chiều tăng/giảm/bằng nhau, đặt ngay cạnh số tháng trước cho dễ đối chiếu.
+  const monthDeltaHtml = (thisMonth, lastMonth) => {
+    const t = thisMonth ?? 0, l = lastMonth ?? 0;
+    const arrow = t > l ? `<span style="color:var(--green)">▲</span>` : t < l ? `<span style="color:var(--red)">▼</span>` : `<span class="muted">—</span>`;
+    return ` · ${l} tháng trước ${arrow}`;
+  };
   const stageStatCard = (icon, title, s, view, subKey) => `
     <div class="card" style="cursor:pointer;text-align:left" data-goto="${esc(view)}" data-gotosub="${esc(subKey || "")}" tabindex="0" role="button">
       <div class="n">${icon} ${s ? s.total : "–"}</div><div class="l">${esc(title)}</div>
-      ${s ? `<div style="font-size:11px;margin-top:4px;color:var(--accent2)">${s.trong_thang ?? 0} trong tháng này</div>
+      ${s ? `<div style="font-size:11px;margin-top:4px;color:var(--accent2)">${s.trong_thang ?? 0} trong tháng này${monthDeltaHtml(s.trong_thang, s.thang_truoc)}</div>
       <div class="muted" style="font-size:11px;margin-top:2px;line-height:1.6">
         ${s.hoan_thanh_hom_nay ? `<span style="color:var(--green)">${s.hoan_thanh_hom_nay} xong hôm nay</span> · ` : ""}
         <span style="color:var(--green)">${s.hoan_thanh}</span> hoàn thành ·
@@ -4199,6 +4206,10 @@ VIEWS.batchpacklots = async function () {
     GET("/finished-products").catch(() => []), GET("/lines").catch(() => []),
     GET("/batch-pack-lots/eligible-bbt-lines").catch(() => []), GET("/beer-types").catch(() => [])]);
   const lotByCode = Object.fromEntries(lots.map(f => [f.filter_lot_id, f.filter_lot_code]));
+  // "Loại chiết" (yêu cầu người dùng 2026-11-30: "thêm cho tôi loại chiết: Chai, lon, keg") —
+  // BatchPackLot không tự lưu category, kế thừa từ BatchFilterLot nguồn (mirror cách Lọc/Chiết
+  // show*/qc_catalog.py đã đọc category ở các nơi khác — xem showBatchFilterLot's "Loại sản phẩm").
+  const lotCategoryById = Object.fromEntries(lots.map(f => [f.filter_lot_id, f.category]));
   // Hiện ngay Loại bia của dịch trong tank BBT ở MỖI dòng dropdown — yêu cầu người dùng
   // 2026-10-16: "tạo lô thành phẩm từ chiết thì hiện luôn dịch bia là loại dịch nào" (trước đây
   // chỉ suy ra ngầm để lọc "Sản phẩm", người vận hành không thấy ngay trong danh sách chọn tank).
@@ -4241,17 +4252,18 @@ VIEWS.batchpacklots = async function () {
       <div class="panel"><h2>Danh sách lô thành phẩm</h2>
         ${yearFilterControl("batchpacklots", YEARS.batchpacklots)}
         <input class="searchbox" data-tbl="t_packlot" placeholder="Tìm theo mã lô, số lô bia, trạng thái..."/>
-        <div class="tablewrap"><table id="t_packlot"><thead><tr><th>Mã lô TP</th><th>Ngày chiết</th><th>Lô lọc nguồn</th><th>Tank BBT</th><th>SL cấp chiết (hl)</th><th>Số lô bia</th><th>Trạng thái</th><th>Chất lượng</th><th>Duyệt KCS</th></tr></thead>
+        <div class="tablewrap"><table id="t_packlot"><thead><tr><th>Mã lô TP</th><th>Ngày chiết</th><th>Lô lọc nguồn</th><th>Loại sản phẩm</th><th>Tank BBT</th><th>SL cấp chiết (hl)</th><th>Số lô bia</th><th>Trạng thái</th><th>Chất lượng</th><th>Duyệt KCS</th></tr></thead>
           <tbody>${packLotsInYear.map(p => `<tr data-pklot2="${p.pack_lot_id}" style="cursor:pointer">
             <td><code class="k">${esc(p.pack_lot_code)}</code></td>
             <td class="muted">${fmt(p.pack_date)}</td>
             <td><code class="k">${esc(lotByCode[p.filter_lot_id] || p.filter_lot_id)}</code></td>
+            <td class="muted">${esc(lotCategoryById[p.filter_lot_id] || "—")}</td>
             <td>${esc(p.from_bbt || "—")}</td>
             <td>${(p.qty / 100).toLocaleString("vi-VN", {maximumFractionDigits: 3})}</td><td>${esc(p.lot_no || "—")}</td>
             <td>${statusBadge(PACK_LOT_BADGE_CLASS[p.status], p.status_label)}</td>
             <td>${badge(p.quality_status)}</td>
             <td>${pkDuyetCellHtml(p)}</td></tr>`).join("")
-            || '<tr><td colspan=9 class="muted">Chưa có lô thành phẩm nào.</td></tr>'}</tbody></table></div>
+            || '<tr><td colspan=10 class="muted">Chưa có lô thành phẩm nào.</td></tr>'}</tbody></table></div>
       </div>
       <div class="panel" id="pk_detail"><h2>Chi tiết lô thành phẩm</h2><div class="muted">Chọn một lô để xem.</div></div>
     </div>`;
@@ -4577,16 +4589,17 @@ async function showBatchPackLot(packLotId) {
   const listRow = document.querySelector(`[data-pklot2="${packLotId}"]`);
   if (listRow) {
     const cells = listRow.querySelectorAll("td");
-    // Chỉ số cột ĐÚNG theo bảng hiện tại: [0]Mã lô TP [1]Ngày chiết [2]Lô lọc nguồn [3]Tank BBT
-    // [4]SL cấp chiết [5]Số lô bia [6]Trạng thái [7]Chất lượng [8]Duyệt — trước đây lệch 1 cột
-    // (chèn thêm cột "Lô lọc nguồn" sau này nhưng quên dời lại các chỉ số vá tay ở đây), khiến
-    // bấm vào 1 lô làm "Số lô bia" bị ghi đè thành chữ trạng thái ("Hoàn thành"...) và "Tank BBT"
-    // bị ghi đè thành số lít — phát hiện 2026-10-11; rồi lại lệch tiếp khi thêm cột "Chất lượng"
-    // 2026-10-16 (xem pkDuyetCellHtml) — luôn đếm lại chỉ số cột mỗi khi đổi cấu trúc bảng.
-    cells[4].textContent = (p.qty / 100).toLocaleString("vi-VN", {maximumFractionDigits: 3});
-    cells[6].innerHTML = statusBadge(PACK_LOT_BADGE_CLASS[p.status], p.status_label);
-    cells[7].innerHTML = badge(p.quality_status);
-    cells[8].innerHTML = pkDuyetCellHtml(p);
+    // Chỉ số cột ĐÚNG theo bảng hiện tại: [0]Mã lô TP [1]Ngày chiết [2]Lô lọc nguồn [3]Loại sản
+    // phẩm [4]Tank BBT [5]SL cấp chiết [6]Số lô bia [7]Trạng thái [8]Chất lượng [9]Duyệt — trước
+    // đây lệch 1 cột (chèn thêm cột "Lô lọc nguồn" sau này nhưng quên dời lại các chỉ số vá tay ở
+    // đây), khiến bấm vào 1 lô làm "Số lô bia" bị ghi đè thành chữ trạng thái ("Hoàn thành"...) và
+    // "Tank BBT" bị ghi đè thành số lít — phát hiện 2026-10-11; rồi lại lệch tiếp khi thêm cột
+    // "Chất lượng" 2026-10-16 (xem pkDuyetCellHtml), và lại lệch tiếp khi thêm cột "Loại sản phẩm"
+    // 2026-11-30 — luôn đếm lại chỉ số cột mỗi khi đổi cấu trúc bảng.
+    cells[5].textContent = (p.qty / 100).toLocaleString("vi-VN", {maximumFractionDigits: 3});
+    cells[7].innerHTML = statusBadge(PACK_LOT_BADGE_CLASS[p.status], p.status_label);
+    cells[8].innerHTML = badge(p.quality_status);
+    cells[9].innerHTML = pkDuyetCellHtml(p);
   }
   const f = await GET(`/batch-filter-lots/${p.filter_lot_id}`);
   const fp = finishedProducts.find(x => x.finished_product_id === p.finished_product_id);
@@ -12557,8 +12570,10 @@ VIEWS.reports = async function () {
     </div>`;
   } else if (sec === "pack_by_category") {
     // Port từ phần mềm QLSX cũ "BC sản lượng chiết" — yêu cầu người dùng 2026-11-05. Nhóm theo
-    // Loại bia (category) hoặc theo từng SKU (group_by="sku", yêu cầu người dùng 2026-11-05: "báo
-    // cáo theo từng SKU"), kèm % hiệu suất thu hồi tính theo CẢ VÒNG ĐỜI lô lọc (xem docstring
+    // Loại sản phẩm (category: Bia chai/lon/hơi/tươi — ĐỔI NHÃN 2026-11-30, trước đây ghi nhầm
+    // "Loại bia" dù data nguồn luôn là category, không phải beer_type_id/thương hiệu) hoặc theo
+    // từng SKU (group_by="sku", yêu cầu người dùng 2026-11-05: "báo cáo theo từng SKU"), kèm %
+    // hiệu suất thu hồi tính theo CẢ VÒNG ĐỜI lô lọc (xem docstring
     // services/production_reports.py::pack_output_by_category — chỉ tính lô lọc ĐÃ CHIẾT HẾT,
     // xếp vào tháng của lượt tách cuối cùng; theo SKU thì input được PHÂN BỔ theo tỷ trọng output
     // vì 1 lô lọc có thể tách ra nhiều SKU — xem docstring, yield% theo SKU là ước tính).
@@ -12572,20 +12587,20 @@ VIEWS.reports = async function () {
     body = `<div class="panel"><h2>BC sản lượng chiết theo tháng</h2>
       <div class="muted" style="margin-bottom:8px">${pcBySku
         ? "Nhóm theo từng SKU (sản phẩm đóng gói). 1 lô lọc có thể tách ra nhiều SKU — V cấp chiết được phân bổ theo tỷ trọng sản lượng, nên hiệu suất thu hồi % theo SKU là ƯỚC TÍNH."
-        : "Nhóm theo Loại bia."} Chỉ tính lô lọc ĐÃ CHIẾT HẾT trong tháng — lô còn dở sẽ hiện vào tháng khi nó chiết xong.</div>
+        : "Nhóm theo Loại sản phẩm (Bia chai/lon/hơi/tươi)."} Chỉ tính lô lọc ĐÃ CHIẾT HẾT trong tháng — lô còn dở sẽ hiện vào tháng khi nó chiết xong.</div>
       <div class="row">
         <div class="field"><label>Năm</label><input id="rpc_year" type="number" value="${pcYear}" style="width:90px"/></div>
         <div class="field"><label>Tháng</label><input id="rpc_month" type="number" min="1" max="12" value="${pcMonth}" style="width:70px"/></div>
         <div class="field"><label>Nhóm theo</label>
           <select id="rpc_groupby">
-            <option value="category" ${!pcBySku ? "selected" : ""}>Loại bia</option>
+            <option value="category" ${!pcBySku ? "selected" : ""}>Loại sản phẩm</option>
             <option value="sku" ${pcBySku ? "selected" : ""}>Từng SKU</option>
           </select>
         </div>
         <button class="btn" id="rpc_apply" style="align-self:flex-end">Xem</button>
       </div>
       <div class="tablewrap"><table>
-        <thead><tr><th>${pcBySku ? "SKU" : "Loại bia"}</th><th>Số lô lọc</th><th>V cấp chiết (hl)</th><th>Quy ra lít</th><th>Số thùng/kiện</th><th>Hiệu suất thu hồi %</th></tr></thead>
+        <thead><tr><th>${pcBySku ? "SKU" : "Loại sản phẩm"}</th><th>Số lô lọc</th><th>V cấp chiết (hl)</th><th>Quy ra lít</th><th>Số thùng/kiện</th><th>Hiệu suất thu hồi %</th></tr></thead>
         <tbody>${pcItems.map(i => `<tr>
           <td>${pcBySku ? `<code class="k">${esc(i.finished_product_code || "—")}</code> ${esc(i.finished_product_name)}` : esc(i.category)}</td>
           <td>${i.filter_batch_count}</td>
@@ -12611,7 +12626,7 @@ VIEWS.reports = async function () {
         <button class="btn" id="rpcu_apply" style="align-self:flex-end">Xem</button>
       </div>
       <div class="tablewrap"><table>
-        <thead><tr><th>Mã SP</th><th>Tên sản phẩm</th><th>Loại bia</th><th>Trong ngày</th><th>Lũy kế tuần</th><th>Lũy kế tháng</th><th>Lũy kế năm</th></tr></thead>
+        <thead><tr><th>Mã SP</th><th>Tên sản phẩm</th><th>Loại sản phẩm</th><th>Trong ngày</th><th>Lũy kế tuần</th><th>Lũy kế tháng</th><th>Lũy kế năm</th></tr></thead>
         <tbody>${pcuItems.map(i => `<tr>
           <td><code class="k">${esc(i.finished_product_code)}</code></td><td>${esc(i.finished_product_name)}</td>
           <td class="muted">${esc(i.category || "—")}</td>
