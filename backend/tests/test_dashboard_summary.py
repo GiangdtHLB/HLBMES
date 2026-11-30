@@ -418,3 +418,34 @@ def test_dashboard_trong_thang_counts_items_created_this_month(client, admin_h, 
     assert after["lenh_nau"]["trong_thang"] == before["lenh_nau"]["trong_thang"] + 1
     # "Tank đang lên men" không có trong_thang (snapshot trạng thái hiện tại, không phải lịch sử).
     assert "trong_thang" not in after["tank_len_men"]
+
+
+def test_dashboard_thang_truoc_counts_items_from_previous_month(client, admin_h, lager_product_id, monkeypatch):
+    """Bổ sung 2026-11-30: "thêm cho tôi, tháng trước/tháng này" — mỗi thẻ có thêm `thang_truoc`,
+    đếm đúng tháng LIỀN TRƯỚC tháng hiện tại (giờ VN). Tạo 1 Lệnh nấu ở "hiện tại" THẬT (utcnow
+    mặc định, luôn rơi đúng tháng hiện tại lúc test chạy), rồi giả lập "hiện tại" NHẢY SANG THÁNG
+    SAU (monkeypatch dashboard.utcnow) để chính tháng vừa tạo đơn trở thành "tháng trước" so với
+    mốc giả lập — mirror kỹ thuật monkeypatch utcnow đã dùng ở
+    test_filter_line_utilization_report.py."""
+    from datetime import datetime, timezone
+    from app.services import dashboard as dashboard_svc
+
+    created = client.post("/api/brewing/orders", headers=admin_h, json={
+        "order_code": "LN-DASH-THANGTRUOC", "product_id": lager_product_id, "auto_from_bom": False,
+        "planned_volume_hl": 100.0})
+    assert created.status_code == 201, created.text
+    before_fake_now = client.get("/api/reports/dashboard-summary", headers=admin_h).json()
+
+    real_now = datetime.now(timezone.utc)
+    fake_year = real_now.year + 1 if real_now.month == 12 else real_now.year
+    fake_month = 1 if real_now.month == 12 else real_now.month + 1
+    fake_now = real_now.replace(year=fake_year, month=fake_month, day=1, hour=0, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(dashboard_svc, "utcnow", lambda: fake_now)
+
+    after = client.get("/api/reports/dashboard-summary", headers=admin_h).json()
+    # Moi don tao "thang nay" (that) gio thanh "thang truoc" so voi moc gia lap -> thang_truoc
+    # (sau) phai bang DUNG trong_thang (truoc khi gia lap), va trong_thang (sau) ve 0 vi chua co
+    # gi tao trong thang gia lap moi.
+    assert after["lenh_nau"]["thang_truoc"] == before_fake_now["lenh_nau"]["trong_thang"]
+    assert after["lenh_nau"]["trong_thang"] == 0
+    assert "thang_truoc" not in after["tank_len_men"]

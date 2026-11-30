@@ -71,21 +71,42 @@ def _batch_counts(rows: list, ended_attr: str = "ended_at") -> dict:
     return {"total": total, "dang_thuc_hien": total - done, "hoan_thanh": done, "hoan_thanh_hom_nay": done_today}
 
 
-def _count_this_month(items: list, date_getter) -> int:
+def _count_in_month(items: list, date_getter, year: int, month: int) -> int:
     """Đếm số phần tử có mốc thời gian (`date_getter(item)`, quy đổi giờ VN) rơi vào ĐÚNG
-    tháng/năm hiện tại (giờ VN) — dùng cho "trong tháng" ở production_summary() (yêu cầu người
-    dùng 2026-11-11: "Tính ra số theo tháng trên dashboard nữa"). `date_getter` nhận 1 phần tử,
-    trả về datetime hoặc None (bỏ qua None — dữ liệu cũ thiếu mốc thời gian tương ứng)."""
-    today = _local_date(utcnow())
+    tháng/năm truyền vào — hàm lõi dùng chung bởi _count_this_month()/_count_last_month().
+    `date_getter` nhận 1 phần tử, trả về datetime hoặc None (bỏ qua None — dữ liệu cũ thiếu
+    mốc thời gian tương ứng)."""
     count = 0
     for it in items:
         d = date_getter(it)
         if d is None:
             continue
         ld = _local_date(d)
-        if ld and ld.year == today.year and ld.month == today.month:
+        if ld and ld.year == year and ld.month == month:
             count += 1
     return count
+
+
+def _month_before(year: int, month: int) -> tuple:
+    """Tháng/năm liền trước — xử lý lùi qua năm trước khi tháng hiện tại là tháng 1."""
+    return (year - 1, 12) if month == 1 else (year, month - 1)
+
+
+def _count_this_month(items: list, date_getter) -> int:
+    """"Trong tháng này" — yêu cầu người dùng 2026-11-11: "Tính ra số theo tháng trên dashboard
+    nữa". Mốc dùng để tính riêng từng loại (không dùng chung 1 field vì mỗi loại lưu mốc "phát
+    sinh" khác tên — xem production_summary())."""
+    today = _local_date(utcnow())
+    return _count_in_month(items, date_getter, today.year, today.month)
+
+
+def _count_last_month(items: list, date_getter) -> int:
+    """"Trong tháng trước" — bổ sung cùng ý nghĩa với _count_this_month() để so sánh 2 tháng
+    liền kề ngay trên Dashboard (yêu cầu người dùng 2026-11-30: "thêm cho tôi, tháng trước/
+    tháng này")."""
+    today = _local_date(utcnow())
+    y, m = _month_before(today.year, today.month)
+    return _count_in_month(items, date_getter, y, m)
 
 
 def _batch_tank_len_men_counts(db: Session) -> dict:
@@ -143,9 +164,11 @@ def production_summary(db: Session) -> dict:
     lên men — khác hẳn ý nghĩa "tổng số mẻ", vì 1 tank vật lý chỉ có thể ở ĐÚNG 1 trạng thái tại
     1 thời điểm (không có "lịch sử" để cộng dồn như mẻ nấu/lọc/chiết — KHÔNG có "trong_thang").
 
-    `trong_thang`: số phát sinh trong THÁNG HIỆN TẠI (giờ VN, xem _count_this_month) — yêu cầu
-    người dùng 2026-11-11: "Tính ra số theo tháng trên dashboard nữa". Mốc dùng để tính riêng
-    từng loại (không dùng chung 1 field vì mỗi loại lưu mốc "phát sinh" khác tên):
+    `trong_thang`/`thang_truoc`: số phát sinh trong THÁNG HIỆN TẠI / THÁNG LIỀN TRƯỚC (giờ VN,
+    xem _count_this_month/_count_last_month) — yêu cầu người dùng 2026-11-11: "Tính ra số theo
+    tháng trên dashboard nữa", bổ sung 2026-11-30: "thêm cho tôi, tháng trước/tháng này" (so
+    sánh 2 tháng liền kề). Mốc dùng để tính riêng từng loại (không dùng chung 1 field vì mỗi
+    loại lưu mốc "phát sinh" khác tên):
     - Lệnh nấu/Lệnh lọc: `created_at` (lúc lập lệnh).
     - Mẻ nấu: `start_at` (giờ bắt đầu nấu thật, mirror brew_volume_by_product dùng field này).
     - Mẻ lọc: `started_at` (giờ bắt đầu rút dịch THEO NGHIỆP VỤ), lùi về `created_at` nếu thiếu
@@ -156,19 +179,29 @@ def production_summary(db: Session) -> dict:
     batches = db.execute(select(BatchExecution)).scalars().all()
     filter_lot_batches = db.execute(select(BatchFilterLotBatch)).scalars().all()
     pack_lots = db.execute(select(BatchPackLot)).scalars().all()
+    lenh_nau_date = lambda o: o["created_at"]
+    lenh_loc_date = lambda o: o["created_at"]
+    me_nau_date = lambda b: b.start_at
+    me_loc_date = lambda b: b.started_at or b.created_at
+    me_chiet_date = lambda p: p.pack_date
     return {
         "lenh_nau": {**_order_counts(brew_orders, "is_complete", "is_executed"),
-                    "trong_thang": _count_this_month(brew_orders, lambda o: o["created_at"])},
+                    "trong_thang": _count_this_month(brew_orders, lenh_nau_date),
+                    "thang_truoc": _count_last_month(brew_orders, lenh_nau_date)},
         "lenh_loc": {**_order_counts(
             [{"is_complete": o["is_complete"], "is_executed": o["status"] != "planned"} for o in filter_orders],
             "is_complete", "is_executed"),
-            "trong_thang": _count_this_month(filter_orders, lambda o: o["created_at"])},
+            "trong_thang": _count_this_month(filter_orders, lenh_loc_date),
+            "thang_truoc": _count_last_month(filter_orders, lenh_loc_date)},
         "me_nau": {**_batch_counts(batches, ended_attr="end_at"),
-                  "trong_thang": _count_this_month(batches, lambda b: b.start_at)},
+                  "trong_thang": _count_this_month(batches, me_nau_date),
+                  "thang_truoc": _count_last_month(batches, me_nau_date)},
         "me_loc": {**_batch_counts(filter_lot_batches, ended_attr="ended_at"),
-                  "trong_thang": _count_this_month(filter_lot_batches, lambda b: b.started_at or b.created_at)},
+                  "trong_thang": _count_this_month(filter_lot_batches, me_loc_date),
+                  "thang_truoc": _count_last_month(filter_lot_batches, me_loc_date)},
         "me_chiet": {**_batch_counts(pack_lots, ended_attr="approved_at"),
-                    "trong_thang": _count_this_month(pack_lots, lambda p: p.pack_date)},
+                    "trong_thang": _count_this_month(pack_lots, me_chiet_date),
+                    "thang_truoc": _count_last_month(pack_lots, me_chiet_date)},
         "tank_len_men": _batch_tank_len_men_counts(db),
     }
 

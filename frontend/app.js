@@ -661,10 +661,17 @@ VIEWS.dashboard = async function () {
       <span style="width:9px;height:9px;border-radius:2px;background:${EXPIRY_COLOR[s]};display:inline-block"></span>
       ${EXPIRY_STATUS_LABEL[s]}</span>`).join("");
 
+  // So sánh "trong tháng này" với "tháng trước" (yêu cầu người dùng 2026-11-30) — mũi tên màu
+  // xanh/đỏ/xám theo chiều tăng/giảm/bằng nhau, đặt ngay cạnh số tháng trước cho dễ đối chiếu.
+  const monthDeltaHtml = (thisMonth, lastMonth) => {
+    const t = thisMonth ?? 0, l = lastMonth ?? 0;
+    const arrow = t > l ? `<span style="color:var(--green)">▲</span>` : t < l ? `<span style="color:var(--red)">▼</span>` : `<span class="muted">—</span>`;
+    return ` · ${l} tháng trước ${arrow}`;
+  };
   const stageStatCard = (icon, title, s, view, subKey) => `
     <div class="card" style="cursor:pointer;text-align:left" data-goto="${esc(view)}" data-gotosub="${esc(subKey || "")}" tabindex="0" role="button">
       <div class="n">${icon} ${s ? s.total : "–"}</div><div class="l">${esc(title)}</div>
-      ${s ? `<div style="font-size:11px;margin-top:4px;color:var(--accent2)">${s.trong_thang ?? 0} trong tháng này</div>
+      ${s ? `<div style="font-size:11px;margin-top:4px;color:var(--accent2)">${s.trong_thang ?? 0} trong tháng này${monthDeltaHtml(s.trong_thang, s.thang_truoc)}</div>
       <div class="muted" style="font-size:11px;margin-top:2px;line-height:1.6">
         ${s.hoan_thanh_hom_nay ? `<span style="color:var(--green)">${s.hoan_thanh_hom_nay} xong hôm nay</span> · ` : ""}
         <span style="color:var(--green)">${s.hoan_thanh}</span> hoàn thành ·
