@@ -12570,8 +12570,10 @@ VIEWS.reports = async function () {
     </div>`;
   } else if (sec === "pack_by_category") {
     // Port từ phần mềm QLSX cũ "BC sản lượng chiết" — yêu cầu người dùng 2026-11-05. Nhóm theo
-    // Loại bia (category) hoặc theo từng SKU (group_by="sku", yêu cầu người dùng 2026-11-05: "báo
-    // cáo theo từng SKU"), kèm % hiệu suất thu hồi tính theo CẢ VÒNG ĐỜI lô lọc (xem docstring
+    // Loại sản phẩm (category: Bia chai/lon/hơi/tươi — ĐỔI NHÃN 2026-11-30, trước đây ghi nhầm
+    // "Loại bia" dù data nguồn luôn là category, không phải beer_type_id/thương hiệu) hoặc theo
+    // từng SKU (group_by="sku", yêu cầu người dùng 2026-11-05: "báo cáo theo từng SKU"), kèm %
+    // hiệu suất thu hồi tính theo CẢ VÒNG ĐỜI lô lọc (xem docstring
     // services/production_reports.py::pack_output_by_category — chỉ tính lô lọc ĐÃ CHIẾT HẾT,
     // xếp vào tháng của lượt tách cuối cùng; theo SKU thì input được PHÂN BỔ theo tỷ trọng output
     // vì 1 lô lọc có thể tách ra nhiều SKU — xem docstring, yield% theo SKU là ước tính).
@@ -12585,20 +12587,20 @@ VIEWS.reports = async function () {
     body = `<div class="panel"><h2>BC sản lượng chiết theo tháng</h2>
       <div class="muted" style="margin-bottom:8px">${pcBySku
         ? "Nhóm theo từng SKU (sản phẩm đóng gói). 1 lô lọc có thể tách ra nhiều SKU — V cấp chiết được phân bổ theo tỷ trọng sản lượng, nên hiệu suất thu hồi % theo SKU là ƯỚC TÍNH."
-        : "Nhóm theo Loại bia."} Chỉ tính lô lọc ĐÃ CHIẾT HẾT trong tháng — lô còn dở sẽ hiện vào tháng khi nó chiết xong.</div>
+        : "Nhóm theo Loại sản phẩm (Bia chai/lon/hơi/tươi)."} Chỉ tính lô lọc ĐÃ CHIẾT HẾT trong tháng — lô còn dở sẽ hiện vào tháng khi nó chiết xong.</div>
       <div class="row">
         <div class="field"><label>Năm</label><input id="rpc_year" type="number" value="${pcYear}" style="width:90px"/></div>
         <div class="field"><label>Tháng</label><input id="rpc_month" type="number" min="1" max="12" value="${pcMonth}" style="width:70px"/></div>
         <div class="field"><label>Nhóm theo</label>
           <select id="rpc_groupby">
-            <option value="category" ${!pcBySku ? "selected" : ""}>Loại bia</option>
+            <option value="category" ${!pcBySku ? "selected" : ""}>Loại sản phẩm</option>
             <option value="sku" ${pcBySku ? "selected" : ""}>Từng SKU</option>
           </select>
         </div>
         <button class="btn" id="rpc_apply" style="align-self:flex-end">Xem</button>
       </div>
       <div class="tablewrap"><table>
-        <thead><tr><th>${pcBySku ? "SKU" : "Loại bia"}</th><th>Số lô lọc</th><th>V cấp chiết (hl)</th><th>Quy ra lít</th><th>Số thùng/kiện</th><th>Hiệu suất thu hồi %</th></tr></thead>
+        <thead><tr><th>${pcBySku ? "SKU" : "Loại sản phẩm"}</th><th>Số lô lọc</th><th>V cấp chiết (hl)</th><th>Quy ra lít</th><th>Số thùng/kiện</th><th>Hiệu suất thu hồi %</th></tr></thead>
         <tbody>${pcItems.map(i => `<tr>
           <td>${pcBySku ? `<code class="k">${esc(i.finished_product_code || "—")}</code> ${esc(i.finished_product_name)}` : esc(i.category)}</td>
           <td>${i.filter_batch_count}</td>
@@ -12624,7 +12626,7 @@ VIEWS.reports = async function () {
         <button class="btn" id="rpcu_apply" style="align-self:flex-end">Xem</button>
       </div>
       <div class="tablewrap"><table>
-        <thead><tr><th>Mã SP</th><th>Tên sản phẩm</th><th>Loại bia</th><th>Trong ngày</th><th>Lũy kế tuần</th><th>Lũy kế tháng</th><th>Lũy kế năm</th></tr></thead>
+        <thead><tr><th>Mã SP</th><th>Tên sản phẩm</th><th>Loại sản phẩm</th><th>Trong ngày</th><th>Lũy kế tuần</th><th>Lũy kế tháng</th><th>Lũy kế năm</th></tr></thead>
         <tbody>${pcuItems.map(i => `<tr>
           <td><code class="k">${esc(i.finished_product_code)}</code></td><td>${esc(i.finished_product_name)}</td>
           <td class="muted">${esc(i.category || "—")}</td>
