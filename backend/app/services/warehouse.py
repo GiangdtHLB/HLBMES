@@ -2184,6 +2184,24 @@ def fulfill_request_line(db: Session, request_id: str, line_id: str, user: User,
     total = round(sum(float(p["quantity"]) for p in picks), 4)
     if abs(total - line.quantity) > 1e-6:
         raise DomainError(f"Tổng số lượng các lô ({total}) phải bằng đúng số lượng đề nghị ({line.quantity}).")
+    # Chặn SỚM + báo RÕ bằng tồn THẬT hiện tại (không phải tồn tính-đến-"Ngày đề nghị nhận
+    # kho") — TRƯỚC cả bước hỏi "Lý do khác FIFO" bên dưới. Phiếu khai lùi ngày được TẠO hợp lệ
+    # dựa theo tồn tại đúng ngày đó (create_request, yêu cầu người dùng 2026-09-19), nhưng nếu để
+    # pending đủ lâu, tồn thật có thể đã bị CÁC PHIẾU KHÁC rút hết từ đó tới nay — khi đó bước
+    # kiểm FIFO/as_of bên dưới vẫn "qua" (vì nó chỉ so với tồn tính-đến-ngày-đề-nghị), người dùng
+    # phải nhập "Lý do" xong mới phát hiện `_transfer_lot` chặn vì tồn thật = 0, rất khó hiểu (bug
+    # thực tế, yêu cầu người dùng 2026-12-02, phiếu DN-20261125-35E9A/2NP01). Kiểm TRƯỚC ở đây để
+    # báo 1 lần, rõ ràng, đúng nguyên nhân.
+    real_avail = _stock_at_company(db, line.material_id)
+    if real_avail + 1e-6 < line.quantity:
+        mat = db.get(Material, line.material_id)
+        when = (f' (phiếu lập dựa theo tồn tính đến "Ngày đề nghị nhận kho" '
+                f'{req.requested_receipt_date:%d/%m/%Y %H:%M})') if req.requested_receipt_date else ""
+        raise DomainError(
+            f"Không thể xuất: tồn Kho công ty THỰC TẾ hiện chỉ còn {round(real_avail, 4)} {line.uom} — không đủ "
+            f"{line.quantity} {line.uom} đang đề nghị cho '{mat.code if mat else line.material_id}'{when}, nhiều "
+            "khả năng do (các) phiếu khác đã xuất bớt vật tư này sau đó. Hãy \"Từ chối\" dòng này nếu không còn "
+            "cần nữa, hoặc chờ nhập thêm tồn Kho công ty rồi thử lại.")
     ts = req.requested_receipt_date
     # 1 cache DÙNG CHUNG cho cả hàm — mọi pick của dòng này đều cùng 1 `ts`, nên
     # lot_on_hand_as_of chỉ cần quét lại StockMovement 1 LẦN (seed sẵn từ asof_cap bên dưới) thay
@@ -2389,10 +2407,19 @@ def fulfill_all_lines(db: Session, request_id: str, user: User,
             if remaining > 1e-6:
                 plan = []
         if not plan:
+            # Nêu RÕ số liệu thật (capped_avail đã tự loại lô đang HOLD/chờ QC lẫn phần vượt as_of)
+            # thay vì câu chung chung cũ — mirror cách diễn đạt mới ở fulfill_request_line (yêu cầu
+            # người dùng 2026-12-02: phát hiện qua phiếu DN-20261125-35E9A/2NP01, tồn tính-đến-
+            # "Ngày đề nghị nhận kho" vẫn đủ nhưng tồn THẬT đã bị phiếu khác rút hết từ đó tới nay).
             mat = materials_by_id.get(line.material_id)
+            capped_avail = round(sum(avail_qty(c) for c in all_avail), 4)
             skipped.append({"line_id": line.line_id, "material_id": line.material_id,
                             "material_code": mat.code if mat else None, "material_name": mat.name if mat else None,
-                            "reason": "Không đủ tồn (kể cả cộng nhiều lô) hoặc đang chờ duyệt QC — cần xử lý thủ công."})
+                            "reason": (f"Không đủ tồn: Kho công ty hiện chỉ có {capped_avail} {line.uom} khả dụng "
+                                      f"(đã loại lô đang chờ duyệt QC/vượt tồn tính đến ngày đề nghị) — thiếu "
+                                      f"{round(line.quantity - capped_avail, 4)} {line.uom} so với đề nghị "
+                                      f"({line.quantity} {line.uom}). Hãy \"Từ chối\" dòng này nếu không còn cần "
+                                      "nữa, hoặc chờ nhập thêm tồn Kho công ty rồi thử lại.")})
             continue
         # Lấy oldest-first xuyên suốt nên lô ĐẦU trong plan luôn là lô cũ nhất khả dụng TÍNH ĐẾN
         # ĐÚNG `ts` — phải truyền as_of=ts cho _is_oldest_company_lot để dùng CHUNG tiêu chí lọc

@@ -546,6 +546,92 @@ def test_create_request_blocked_when_insufficient_stock_as_of_requested_date(
                headers=thukho_h, json={})
 
 
+def test_fulfill_request_line_blocks_with_clear_message_when_real_stock_drained_after_request_date(
+        client, admin_h, thukho_h, vanhanh_h):
+    """Yêu cầu người dùng 2026-12-02 (phiếu thật DN-20261125-35E9A/2NP01): phiếu được TẠO hợp lệ
+    dựa theo tồn tính-đến-"Ngày đề nghị nhận kho" (create_request's as-of check, yêu cầu người
+    dùng 2026-09-19) — nhưng nếu để pending đủ lâu, 1 giao dịch KHÁC (ở đây: Xuất tự do) có thể
+    đã rút hết tồn THẬT ở Kho công ty tính đến NGAY BÂY GIỜ, dù vẫn đủ tính theo ngày đề nghị cũ.
+
+    Trước đây `fulfill_request_line` chỉ so với tồn as-of (`asof_cap`) nên vẫn "qua" bước này,
+    bắt người dùng nhập "Lý do khác FIFO" (vì so lô cũ nhất theo tồn HIỆN TẠI lại rỗng) rồi mới
+    thất bại ở `_transfer_lot` với lỗi tồn=0 khó hiểu, không nói rõ nguyên nhân. Giờ phải chặn
+    NGAY, 1 lần, nêu rõ số liệu thật + gợi ý hướng xử lý."""
+    from datetime import timedelta
+    from app.common import utcnow
+
+    mat_id = _create_material(client, admin_h, "REALSTOCK-DRAIN-MAT")
+    now = utcnow()
+    # Nhập kho lùi ngày (received_at) rồi "Ngày đề nghị nhận kho" ngay sau đó, rồi rút tồn (Xuất
+    # tự do) ở 1 mốc SAU NỮA nhưng vẫn phải <= "bây giờ" (issue() không cho khai ngày TƯƠNG LAI,
+    # khác receive() — "Ngày xuất không được sau thời điểm hiện tại") — mirror chính xác trình tự
+    # thật trên production (phiếu khai lùi ngày, rồi phiếu/giao dịch khác rút tồn SAU đó).
+    lot_id = client.post("/api/warehouse/receive", headers=thukho_h,
+                        json={"lot_code": "LOT-REALSTOCK-DRAIN", "material_id": mat_id, "quantity": 10,
+                             "uom": "kg", "location": "Kho công ty",
+                             "received_at": (now - timedelta(minutes=10)).isoformat()}).json()["lot_id"]
+    requested_receipt_date = (now - timedelta(minutes=5)).isoformat()
+    req = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                      json={"lines": [{"material_id": mat_id, "quantity": 3, "uom": "kg"}],
+                           "requested_receipt_date": requested_receipt_date}).json()
+    line_id = req["lines"][0]["line_id"]
+
+    drain = client.post("/api/warehouse/issue", headers=admin_h,
+                        json={"lot_id": lot_id, "quantity": 8, "mode": "tu_do",
+                             "issued_at": (now - timedelta(minutes=2)).isoformat()})
+    assert drain.status_code == 200, drain.text   # tồn thật còn lại: 10 - 8 = 2kg (< 3kg cần)
+
+    blocked = client.post(f"/api/warehouse/requests/{req['request_id']}/lines/{line_id}/fulfill",
+                          headers=thukho_h,
+                          json={"lot_id": lot_id, "quantity": 3, "location_to": "Kho phân xưởng"})
+    assert blocked.status_code >= 400, blocked.text
+    detail = blocked.json()["detail"]
+    assert "tồn kho công ty thực tế" in detail.lower()
+    assert "2" in detail and "3" in detail   # nêu rõ số liệu: còn 2kg, thiếu so với 3kg cần
+
+    lots = {l["lot_id"]: l["quantity"] for l in client.get("/api/lots", headers=thukho_h).json()}
+    assert lots[lot_id] == 2   # không bị trừ tồn dù bị chặn
+
+    client.post(f"/api/warehouse/requests/{req['request_id']}/lines/{line_id}/reject",
+               headers=thukho_h, json={})
+
+
+def test_fulfill_all_lines_skip_reason_shows_real_available_quantity(
+        client, admin_h, thukho_h, vanhanh_h):
+    """Mirror test trên nhưng qua "Duyệt cả phiếu" (fulfill_all_lines) — câu `reason` trong
+    `skipped` giờ phải nêu rõ số tồn khả dụng thật + số thiếu, thay vì câu chung chung cũ."""
+    from datetime import timedelta
+    from app.common import utcnow
+
+    mat_id = _create_material(client, admin_h, "REALSTOCK-DRAIN-ALL-MAT")
+    now = utcnow()
+    lot_id = client.post("/api/warehouse/receive", headers=thukho_h,
+                        json={"lot_code": "LOT-REALSTOCK-DRAIN-ALL", "material_id": mat_id, "quantity": 10,
+                             "uom": "kg", "location": "Kho công ty",
+                             "received_at": (now - timedelta(minutes=10)).isoformat()}).json()["lot_id"]
+    requested_receipt_date = (now - timedelta(minutes=5)).isoformat()
+    req = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                      json={"lines": [{"material_id": mat_id, "quantity": 3, "uom": "kg"}],
+                           "requested_receipt_date": requested_receipt_date}).json()
+    line_id = req["lines"][0]["line_id"]
+
+    drain = client.post("/api/warehouse/issue", headers=admin_h,
+                        json={"lot_id": lot_id, "quantity": 8, "mode": "tu_do",
+                             "issued_at": (now - timedelta(minutes=2)).isoformat()})
+    assert drain.status_code == 200, drain.text
+
+    fa = client.post(f"/api/warehouse/requests/{req['request_id']}/fulfill-all", headers=thukho_h, json={})
+    assert fa.status_code == 200, fa.text
+    skipped = fa.json()["skipped"]
+    assert [s["line_id"] for s in skipped] == [line_id]
+    reason = skipped[0]["reason"].lower()
+    assert "2" in reason and "3" in reason
+    assert "không đủ tồn" in reason
+
+    client.post(f"/api/warehouse/requests/{req['request_id']}/lines/{line_id}/reject",
+               headers=thukho_h, json={})
+
+
 def test_fulfill_blocked_by_earlier_dated_request_not_yet_processed(
         client, admin_h, thukho_h, vanhanh_h):
     """Yêu cầu người dùng 2026-09-19: "duyệt cả phiếu hay duyệt từng vật tư ... phải dựa vào ngày
