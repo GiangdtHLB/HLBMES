@@ -76,7 +76,8 @@ FILTER_LOT_STATUS_LABEL = {"dang_loc": "Đang lọc", "hoan_thanh": "Hoàn thàn
 FILTER_ORDER_STATUS_LABEL = {"planned": "Lập kế hoạch", "dang_loc": "Đang lọc", "hoan_thanh": "Hoàn thành"}
 
 
-def _filter_lot_chiet_status(db: Session, fl: BatchFilterLot) -> Optional[str]:
+def _filter_lot_chiet_status(db: Session, fl: BatchFilterLot, pack_lots_bulk: dict = None,
+                             settings=None) -> Optional[str]:
     """Trạng thái CHIẾT (đóng gói) của lô lọc này — tóm tắt tiến độ rút dịch qua các Lô thành
     phẩm (BatchPackLot) đã tách ra, dùng ĐÚNG 3 mốc/logic đã có sẵn cho BatchPackLot.status (xem
     _pack_lot_status, yêu cầu người dùng gốc 2026-09-02), chỉ khác là GỘP tất cả Lô TP con của lô
@@ -86,11 +87,16 @@ def _filter_lot_chiet_status(db: Session, fl: BatchFilterLot) -> Optional[str]:
     2026-09-25: "thêm cho tôi trạng thái chiết vào đây, khi tạo lô chiết thì sẽ là đang chiết, khi
     chiết > 0 nhưng nhỏ hơn tổng hl, thì là chiết 1 phần, khi tồn là 0 thì là chiết hết"). Trả về
     None nếu CHƯA có Lô thành phẩm nào tách từ lô lọc này (chưa chiết gì cả — không hiện badge)."""
-    pack_lots = db.execute(select(BatchPackLot).where(
-        BatchPackLot.filter_lot_id == fl.filter_lot_id)).scalars().all()
+    # `pack_lots_bulk`/`settings` (tùy chọn) — list_filter_lots tự tải HÀNG LOẠT 1 lần cho CẢ
+    # TRANG thay vì mỗi lô lọc tự truy vấn BatchPackLot + OpsSetting riêng (audit hiệu năng
+    # 2026-12-02 — fix 2026-10-08 ở _refilter_targets chỉ gộp được 1 trong 2 N+1 của
+    # _stamp_filter_lot_label, bỏ sót chỗ này).
+    pack_lots = (pack_lots_bulk.get(fl.filter_lot_id, []) if pack_lots_bulk is not None
+                else db.execute(select(BatchPackLot).where(
+                    BatchPackLot.filter_lot_id == fl.filter_lot_id)).scalars().all())
     if not pack_lots:
         return None
-    tolerance = ops_setting.get_settings(db).empty_bbt_tolerance_hl
+    tolerance = (settings or ops_setting.get_settings(db)).empty_bbt_tolerance_hl
     if abs(fl.on_hand) <= tolerance:
         return "chiet_het"
     ca_total = sum((p.ca1_qty or 0.0) + (p.ca2_qty or 0.0) + (p.ca3_qty or 0.0) for p in pack_lots)
@@ -116,17 +122,19 @@ def _refilter_targets(db: Session) -> dict:
             for src_id, fid, code, bbt in rows if src_id}
 
 
-def _stamp_filter_lot_label(db: Session, fl: BatchFilterLot, refilter_targets: dict = None) -> BatchFilterLot:
+def _stamp_filter_lot_label(db: Session, fl: BatchFilterLot, refilter_targets: dict = None,
+                            pack_lots_bulk: dict = None, settings=None) -> BatchFilterLot:
     """BatchFilterLot trả thẳng ORM object qua response_model=BatchFilterLotOut (không qua dict
     "_out" như BatchTank/BatchFilterOrder) — gắn status_label làm thuộc tính TẠM trên instance
     (không phải cột DB) để Pydantic (from_attributes) đọc được, mirror routers/brewing.py::FILTER_STATUS
     nhưng tính ngay ở đây cho gọn.
 
-    `refilter_targets` (tuỳ chọn) — xem _refilter_targets: truyền vào khi gọi HÀNG LOẠT
-    (list_filter_lots) để tránh N+1; bỏ trống thì tự truy vấn riêng cho đúng 1 lô này (các đường
-    gọi đơn lẻ — create/approve/update 1 lô — chi phí không đáng kể)."""
+    `refilter_targets`/`pack_lots_bulk`/`settings` (tùy chọn) — xem _refilter_targets/
+    _filter_lot_chiet_status: truyền vào khi gọi HÀNG LOẠT (list_filter_lots) để tránh N+1; bỏ
+    trống thì tự truy vấn riêng cho đúng 1 lô này (các đường gọi đơn lẻ — create/approve/update 1
+    lô — chi phí không đáng kể)."""
     fl.status_label = FILTER_LOT_STATUS_LABEL.get(fl.status, fl.status)
-    chiet_status = _filter_lot_chiet_status(db, fl)
+    chiet_status = _filter_lot_chiet_status(db, fl, pack_lots_bulk, settings)
     fl.chiet_status = chiet_status
     fl.chiet_status_label = PACK_LOT_STATUS_LABEL.get(chiet_status, "") if chiet_status else ""
     # Lô lọc này đã TỪNG được chọn làm NGUỒN "lọc lại" cho 1 lô lọc khác chưa — tách riêng khỏi
@@ -1428,7 +1436,16 @@ def list_filter_lots(db: Session) -> list[BatchFilterLot]:
     for fl in lots:
         _resync_filter_lot_status_if_stale(db, fl)
     refilter_targets = _refilter_targets(db)
-    return [_stamp_filter_lot_label(db, fl, refilter_targets) for fl in lots]
+    # pack_lots_bulk: nhóm sẵn BatchPackLot theo filter_lot_id, 1 LẦN cho CẢ TRANG thay vì mỗi lô
+    # lọc tự truy vấn riêng qua _filter_lot_chiet_status (audit hiệu năng 2026-12-02 — fix
+    # 2026-10-08 ở _refilter_targets chỉ gộp được 1 trong 2 N+1 của _stamp_filter_lot_label).
+    filter_lot_ids = [fl.filter_lot_id for fl in lots]
+    pack_lots_bulk: dict = {}
+    for pl in execute_in_chunks(db, lambda chunk: select(BatchPackLot).where(
+            BatchPackLot.filter_lot_id.in_(chunk)), filter_lot_ids, scalars=True):
+        pack_lots_bulk.setdefault(pl.filter_lot_id, []).append(pl)
+    settings = ops_setting.get_settings(db)
+    return [_stamp_filter_lot_label(db, fl, refilter_targets, pack_lots_bulk, settings) for fl in lots]
 
 
 def get_filter_lot(db: Session, filter_lot_id: str) -> BatchFilterLot:
@@ -1953,7 +1970,7 @@ PACK_LOT_STATUS_LABEL = {"dang_chiet": "Đang chiết", "chiet_1_phan": "Chiết
                          "chiet_het": "Chiết hết", "hoan_thanh": "Hoàn thành"}
 
 
-def _pack_lot_status(db: Session, p: BatchPackLot) -> str:
+def _pack_lot_status(db: Session, p: BatchPackLot, filter_lot_bulk: dict = None, settings=None) -> str:
     """Suy hoàn toàn từ dữ liệu (không lưu cột status riêng), mirror _tank_status/
     _sync_filter_lot_status — yêu cầu người dùng 2026-09-02: "Chiết thì bổ sung thêm cột
     trạng thái, Nếu tạo ra lô chiết thì là đang chiết, khi thể tích chiết có sai số bằng +- sai
@@ -1972,15 +1989,19 @@ def _pack_lot_status(db: Session, p: BatchPackLot) -> str:
     ca_total = (p.ca1_qty or 0.0) + (p.ca2_qty or 0.0) + (p.ca3_qty or 0.0)
     if ca_total <= 0:
         return "dang_chiet"
-    fl = db.get(BatchFilterLot, p.filter_lot_id)
-    tolerance = ops_setting.get_settings(db).empty_bbt_tolerance_hl
+    # `filter_lot_bulk`/`settings` (tùy chọn) — list_pack_lots tự tải HÀNG LOẠT 1 lần cho CẢ
+    # TRANG thay vì mỗi Lô TP tự db.get(BatchFilterLot, ...) + tự truy vấn OpsSetting riêng (audit
+    # hiệu năng 2026-12-02 — "Danh sách lô thành phẩm" không giới hạn số dòng, cùng lớp lỗi N+1 đã
+    # sửa ở warehouse.py::list_requests/list_sang_ngang_requests/list_transfer_kcpx_requests).
+    fl = filter_lot_bulk.get(p.filter_lot_id) if filter_lot_bulk is not None else db.get(BatchFilterLot, p.filter_lot_id)
+    tolerance = (settings or ops_setting.get_settings(db)).empty_bbt_tolerance_hl
     if fl is not None and abs(fl.on_hand) <= tolerance:
         return "chiet_het"
     return "chiet_1_phan"
 
 
-def _stamp_pack_lot_status(db: Session, p: BatchPackLot) -> BatchPackLot:
-    status = _pack_lot_status(db, p)
+def _stamp_pack_lot_status(db: Session, p: BatchPackLot, filter_lot_bulk: dict = None, settings=None) -> BatchPackLot:
+    status = _pack_lot_status(db, p, filter_lot_bulk, settings)
     p.status = status
     p.status_label = PACK_LOT_STATUS_LABEL[status]
     return p
@@ -1991,7 +2012,11 @@ def list_pack_lots(db: Session, filter_lot_id: str = None) -> list[BatchPackLot]
     if filter_lot_id:
         stmt = stmt.where(BatchPackLot.filter_lot_id == filter_lot_id)
     rows = db.execute(stmt).scalars().all()
-    return [_stamp_pack_lot_status(db, p) for p in rows]
+    filter_lot_ids = {p.filter_lot_id for p in rows if p.filter_lot_id}
+    filter_lot_bulk = {fl.filter_lot_id: fl for fl in execute_in_chunks(db, lambda chunk: select(
+        BatchFilterLot).where(BatchFilterLot.filter_lot_id.in_(chunk)), list(filter_lot_ids), scalars=True)}
+    settings = ops_setting.get_settings(db)
+    return [_stamp_pack_lot_status(db, p, filter_lot_bulk, settings) for p in rows]
 
 
 def get_pack_lot(db: Session, pack_lot_id: str) -> BatchPackLot:
