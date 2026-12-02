@@ -61,6 +61,23 @@ def list_versions(recipe_id: str, db: Session = Depends(get_db)):
     return versions
 
 
+# Bản "gộp" của /{recipe_id}/versions — trả TOÀN BỘ version của MỌI công thức trong 1 lần gọi,
+# dùng cho màn "Công thức" (liệt kê hết mọi công thức + version con) — trước đây frontend tự lặp
+# GET(`/recipes/${r.recipe_id}/versions`) TUẦN TỰ cho TỪNG công thức (N+1, càng nhiều công thức
+# tích luỹ theo năm càng chậm rõ rệt — audit hiệu năng 2026-12-02, cùng lớp lỗi đã sửa ở
+# batch-tanks). Khai báo TRƯỚC "/{recipe_id}/versions" để không bị route động bắt nhầm
+# "versions-all" thành 1 recipe_id.
+@router.get("/versions-all", response_model=list[RecipeVersionOut])
+def list_all_versions(db: Session = Depends(get_db)):
+    versions = db.execute(
+        select(RecipeVersion).order_by(RecipeVersion.recipe_id, RecipeVersion.version_no)
+    ).scalars().all()
+    used_ids = master_data.used_recipe_version_ids(db, [v.version_id for v in versions])
+    for v in versions:
+        v.is_used = v.version_id in used_ids
+    return versions
+
+
 @router.post("/{recipe_id}/versions", response_model=RecipeVersionOut, status_code=201)
 def create_version(recipe_id: str, payload: RecipeVersionIn, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):

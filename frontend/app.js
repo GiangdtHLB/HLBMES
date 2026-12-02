@@ -1743,9 +1743,15 @@ VIEWS.recipes = async function () {
   // Gom phẳng TOÀN BỘ version của MỌI công thức (kèm mã công thức/loại bia) — dùng cho picker
   // "Gợi ý từ version khác" ở newVersionForm (chọn version bất kỳ, kể cả khác Loại bia, làm mẫu
   // BOM/tham số/chỉ tiêu/quy trình gốc, yêu cầu người dùng 2026-09-01).
+  // 1 lệnh gọi GỘP (/recipes/versions-all) thay vì tự lặp GET(`/recipes/${r.recipe_id}/versions`)
+  // TUẦN TỰ cho TỪNG công thức (N+1 — càng nhiều công thức tích luỹ theo năm càng chậm rõ rệt,
+  // audit hiệu năng 2026-12-02, cùng lớp lỗi đã sửa ở batch-tanks).
+  const allVersions = await GET("/recipes/versions-all");
+  const versionsByRecipe = {};
+  allVersions.forEach(v => (versionsByRecipe[v.recipe_id] = versionsByRecipe[v.recipe_id] || []).push(v));
   CACHE.recipeVersionsFlat = [];
   for (const r of recipes) {
-    const vs = await GET(`/recipes/${r.recipe_id}/versions`);
+    const vs = versionsByRecipe[r.recipe_id] || [];
     vs.forEach(v => CACHE.recipeVersionsFlat.push({ ...v, recipe_code: r.code, beer_type_id: r.beer_type_id }));
     versionsHtml += `<div class="panel"><h2>${esc(r.code)} — ${esc(r.name)} ${badge(beerTypeName(r.beer_type_id))}</h2>
       <button class="btn sm" data-newver="${r.recipe_id}">+ Tạo version (BOM)</button>
@@ -2431,12 +2437,18 @@ VIEWS.batches = async function () {
   const loadVers = () => guard(async () => {
     const order = orders.find(o => o.brew_order_id === $("b_order").value);
     if (!order || !order.beer_type_id) { $("b_ver").innerHTML = "<option>(chưa xác định Loại bia)</option>"; return; }
-    const [recs, beerTypes] = await Promise.all([GET("/recipes"), GET("/beer-types").catch(() => [])]);
+    // 1 lệnh gọi GỘP (/recipes/versions-all) thay vì tự lặp GET(`/recipes/${r.recipe_id}/versions`)
+    // cho từng công thức khớp Loại bia (N nhỏ do mỗi Loại bia chỉ 1 công thức, nhưng gộp luôn cho
+    // nhất quán với VIEWS.recipes — audit hiệu năng 2026-12-02).
+    const [recs, beerTypes, allVers] = await Promise.all([
+      GET("/recipes"), GET("/beer-types").catch(() => []), GET("/recipes/versions-all")]);
     const btById = Object.fromEntries(beerTypes.map(bt => [bt.beer_type_id, bt]));
+    const versByRecipe = {};
+    allVers.forEach(v => (versByRecipe[v.recipe_id] = versByRecipe[v.recipe_id] || []).push(v));
     let opts = "";
     for (const r of recs) {
       if (r.beer_type_id !== order.beer_type_id) continue;
-      const vs = await GET(`/recipes/${r.recipe_id}/versions`);
+      const vs = versByRecipe[r.recipe_id] || [];
       const bt = btById[r.beer_type_id];
       vs.filter(v => v.state === "effective").forEach(v =>
         opts += `<option value="${v.version_id}">${esc(bt ? bt.code : r.code)} · v${v.version_no}</option>`);

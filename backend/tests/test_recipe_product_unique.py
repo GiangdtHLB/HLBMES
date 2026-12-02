@@ -161,3 +161,40 @@ def test_bom_qty_not_scaled_by_planned_volume_hl(client, admin_h):
         assert line["qty_per_batch"] == pytest.approx(15), (
             f"Nhu cầu 1 mẻ phải luôn = 15 (nguyên văn BOM), không phụ thuộc planned_volume_hl={planned_volume_hl}")
         assert line["qty_total"] == pytest.approx(45), "Nhu cầu Tổng mẻ = 15 x 3 mẻ = 45"
+
+
+def test_versions_all_bulk_matches_per_recipe_endpoint_no_cross_contamination(client, admin_h):
+    """Audit hiệu năng 2026-12-02: FE (VIEWS.recipes) trước đây tự lặp GET(`/recipes/${id}/versions`)
+    TUẦN TỰ cho TỪNG công thức (N+1, càng nhiều công thức tích luỹ theo năm càng chậm) — giờ gộp
+    qua GET /recipes/versions-all, 1 lần duy nhất. Dựng 2 công thức ĐỘC LẬP (version khác state,
+    is_used khác nhau), xác nhận bản gộp khớp TUYỆT ĐỐI với gọi riêng từng công thức, không lẫn."""
+    beer_type_a = _a_beer_type(client, admin_h, "BULKVER-A")
+    product_a = _a_product(client, admin_h, "BULKVER-A", beer_type_a)
+    recipe_a, version_a = _an_effective_recipe_version(client, admin_h, beer_type_a, product_a, "CT-BULKVER-A", qty=7)
+
+    beer_type_b = _a_beer_type(client, admin_h, "BULKVER-B")
+    product_b = _a_product(client, admin_h, "BULKVER-B", beer_type_b)
+    recipe_b = client.post("/api/recipes", headers=admin_h,
+                           json={"code": "CT-BULKVER-B", "name": "CT-BULKVER-B", "beer_type_id": beer_type_b})
+    assert recipe_b.status_code == 201, recipe_b.text
+    recipe_id_b = recipe_b.json()["recipe_id"]
+    v_b = client.post(f"/api/recipes/{recipe_id_b}/versions", headers=admin_h,
+                     json={"product_id": product_b, "base_qty": 500, "base_uom": "L"})
+    assert v_b.status_code == 201, v_b.text   # còn "draft", KHÔNG chuyển effective -> is_used khác version_a
+
+    order = client.post("/api/brewing/orders", headers=admin_h,
+                        json={"order_code": "LN-BULKVER-A", "product_id": product_a, "recipe_version_id": version_a,
+                             "planned_batch_count": 1, "planned_volume_hl": 10, "auto_from_bom": True})
+    assert order.status_code == 201, order.text   # version_a giờ "is_used" (đã gắn Lệnh nấu)
+
+    all_versions = client.get("/api/recipes/versions-all", headers=admin_h).json()
+    single_a = client.get(f"/api/recipes/{recipe_a}/versions", headers=admin_h).json()
+    single_b = client.get(f"/api/recipes/{recipe_id_b}/versions", headers=admin_h).json()
+
+    bulk_a = [v for v in all_versions if v["recipe_id"] == recipe_a]
+    bulk_b = [v for v in all_versions if v["recipe_id"] == recipe_id_b]
+    key = lambda v: (v["version_id"], v["state"], v["is_used"])
+    assert sorted(bulk_a, key=key) == sorted(single_a, key=key)
+    assert sorted(bulk_b, key=key) == sorted(single_b, key=key)
+    assert next(v for v in bulk_a if v["version_id"] == version_a)["is_used"] is True
+    assert next(v for v in bulk_b if v["version_id"] == v_b.json()["version_id"])["is_used"] is False

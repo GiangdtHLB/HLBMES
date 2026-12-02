@@ -200,11 +200,13 @@
 
     // --- approve (e-sign) list of review versions ---
     (async () => {
-      let reviewVers = [];
-      for (const r of recipes) {
-        const vers = await GET(`/recipes/${r.recipe_id}/versions`).catch(() => []);
-        vers.filter(v => v.state === "review").forEach(v => reviewVers.push({ ...v, code: r.code }));
-      }
+      // 1 lệnh gọi GỘP (/recipes/versions-all) thay vì tự lặp GET(`/recipes/${r.recipe_id}/versions`)
+      // TUẦN TỰ cho TỪNG công thức (N+1 — audit hiệu năng 2026-12-02, cùng lớp lỗi đã sửa ở
+      // batch-tanks/app.js::VIEWS.recipes).
+      const codeByRecipeId = Object.fromEntries(recipes.map(r => [r.recipe_id, r.code]));
+      const allVers = await GET("/recipes/versions-all").catch(() => []);
+      const reviewVers = allVers.filter(v => v.state === "review")
+        .map(v => ({ ...v, code: codeByRecipeId[v.recipe_id] }));
       if (!reviewVers.length) { $("rc_approve").innerHTML = '<div class="muted">Không có version nào đang chờ duyệt (review).</div>'; return; }
       $("rc_approve").innerHTML = `
         <div class="row">
