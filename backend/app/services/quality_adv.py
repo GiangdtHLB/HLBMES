@@ -455,13 +455,22 @@ def list_samples(db: Session, scope_id: str = None) -> list:
     if scope_id:
         stmt = stmt.where(Sample.scope_id == scope_id)
     rows = db.execute(stmt).scalars().all()
+    # Đếm HÀNG LOẠT số QualityResult/mẫu (1 lần cho CẢ TRANG) thay vì mỗi mẫu tự truy vấn riêng
+    # chỉ để lấy len() — audit hiệu năng 2026-12-02, cùng lớp lỗi N+1 đã sửa ở warehouse.py/
+    # batch_pipeline.py (hiện chưa có màn hình nào gọi list_samples không scope_id nên N thực tế
+    # còn nhỏ, nhưng sửa cho triệt để để không thành bẫy khi tính năng được nối vào giao diện).
+    # QualityResult.sample_id lưu THẬT RA là Sample.sample_code (quy ước có sẵn, không phải khoá
+    # chính Sample.sample_id) — giữ ĐÚNG tiêu chí so khớp gốc, chỉ gộp thành 1 truy vấn.
+    sample_codes = [s.sample_code for s in rows]
+    result_count = {}
+    for code in execute_in_chunks(db, lambda chunk: select(
+            QualityResult.sample_id).where(QualityResult.sample_id.in_(chunk)), sample_codes, scalars=True):
+        result_count[code] = result_count.get(code, 0) + 1
     out = []
     for s in rows:
-        results = db.execute(select(QualityResult).where(
-            QualityResult.sample_id == s.sample_code)).scalars().all()
         out.append({"sample_code": s.sample_code, "scope_type": s.scope_type, "scope_id": s.scope_id,
                     "stage": s.stage, "status": s.status, "test_set": s.test_set,
                     "registered_by": s.registered_by, "registered_at": s.registered_at,
                     "completed_at": s.completed_at, "sample_id": s.sample_id,
-                    "result_count": len(results)})
+                    "result_count": result_count.get(s.sample_code, 0)})
     return out
