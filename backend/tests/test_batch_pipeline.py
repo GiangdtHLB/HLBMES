@@ -420,3 +420,27 @@ def test_pack_lot_status_dang_chiet_1_phan_chiet_het(client, admin_h):
                         params={"filter_lot_id": filter_lot_id}).json()
     assert {p["pack_lot_id"]: p["status"] for p in listed} == {
         pack_lot_id: "chiet_het", pack_lot_id2: "chiet_het"}
+
+
+def test_list_tanks_batch_ids_matches_single_tank_batches_endpoint(client, admin_h):
+    """Audit hiệu năng 2026-12-02: FE (VIEWS.batches/VIEWS.batchtanks) trước đây tự gọi riêng
+    GET /batch-tanks/{id}/batches cho TỪNG tank (N+1 round-trip) chỉ để biết tank nào gộp mẻ nào —
+    giờ GET /batch-tanks (list) phải tự trả kèm `batch_ids` đúng cho TỪNG tank, không lẫn giữa 2
+    tank khác nhau."""
+    batch_a = _make_batch(client, admin_h, "10")
+    _run_batch_to_completed(client, admin_h, batch_a)
+    batch_b = _make_batch(client, admin_h, "11")
+    _run_batch_to_completed(client, admin_h, batch_b)
+    tank_a = _merge_tank(client, admin_h, [batch_a], "BATCHIDS-A")
+    tank_b = _merge_tank(client, admin_h, [batch_b], "BATCHIDS-B")
+
+    listed = client.get("/api/batch-tanks", headers=admin_h).json()
+    row_a = next(t for t in listed if t["tank_id"] == tank_a["tank_id"])
+    row_b = next(t for t in listed if t["tank_id"] == tank_b["tank_id"])
+    assert row_a["batch_ids"] == [batch_a]
+    assert row_b["batch_ids"] == [batch_b]
+
+    single_a = client.get(f"/api/batch-tanks/{tank_a['tank_id']}/batches", headers=admin_h).json()
+    single_b = client.get(f"/api/batch-tanks/{tank_b['tank_id']}/batches", headers=admin_h).json()
+    assert row_a["batch_ids"] == single_a["batch_ids"]
+    assert row_b["batch_ids"] == single_b["batch_ids"]

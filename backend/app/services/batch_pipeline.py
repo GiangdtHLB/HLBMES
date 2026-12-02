@@ -415,6 +415,12 @@ def _tank_out(db: Session, tank: BatchTank, ctx: dict = None) -> dict:
         # không query thêm.
         "has_len_men_chinh_result": bool(chinh_results),
         "has_len_men_phu_result": bool(phu_results),
+        # Mẻ nấu đã gộp vào tank này — trả thẳng kèm ở đây (đã tính sẵn ở `batches` phía trên, chỉ
+        # lấy id) để frontend KHÔNG phải tự gọi riêng GET /batch-tanks/{id}/batches cho TỪNG tank
+        # (N+1 phía FE — audit hiệu năng 2026-12-02: VIEWS.batches/VIEWS.batchtanks đều tự
+        # Promise.all gọi lại API đó cho mọi tank chỉ để tra tank nào gộp mẻ nào, trong khi
+        # GET /batch-tanks đã tải sẵn đủ dữ liệu để tính ngay tại đây).
+        "batch_ids": [b.batch_id for b in batches],
     }
 
 

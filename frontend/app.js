@@ -2358,15 +2358,17 @@ VIEWS.batches = async function () {
   const [batches, orders, workOrdersB, allLinesB, tanksB] = await Promise.all([
     GET("/batches"), GET("/brewing/orders"), GET("/workorders").catch(() => []), GET("/lines").catch(() => []),
     GET("/batch-tanks").catch(() => [])]);
-  // Mẻ nấu -> Tank lên men đã gộp (nếu có) — BatchExecution không tự lưu tank_id, phải tra
-  // ngược qua BatchTankLink của từng tank (mirror VIEWS.batchtanks's usedBatchIds), yêu cầu
-  // người dùng 2026-09-03: "thêm cột tank lên men nào".
+  // Mẻ nấu -> Tank lên men đã gộp (nếu có) — GET /batch-tanks đã trả kèm batch_ids ngay trong mỗi
+  // tank (xem services/batch_pipeline.py::_tank_out) nên đọc thẳng từ `tanksB`, KHÔNG tự gọi
+  // riêng GET /batch-tanks/{id}/batches cho TỪNG tank nữa (N+1 — audit hiệu năng 2026-12-02:
+  // trước đây mỗi lần mở tab "Nấu" tốn thêm 1 lượt round-trip/tank, càng nhiều tank càng chậm rõ
+  // rệt — mirror VIEWS.batchtanks's usedBatchIds, yêu cầu người dùng 2026-09-03: "thêm cột tank
+  // lên men nào").
   const batchTankLabelById = {};
-  await Promise.all(tanksB.map(async (t) => {
+  tanksB.forEach(t => {
     const label = t.tank_lm ? `${t.tank_lm} (Lô ${t.tank_code})` : `Lô ${t.tank_code}`;
-    const linked = await GET(`/batch-tanks/${t.tank_id}/batches`).catch(() => ({ batch_ids: [] }));
-    (linked.batch_ids || []).forEach(bid => { batchTankLabelById[bid] = label; });
-  }));
+    (t.batch_ids || []).forEach(bid => { batchTankLabelById[bid] = label; });
+  });
   // "Lệnh nấu" (b_order) ẩn bớt lệnh đã "hoàn thành" (is_complete) cho gọn — NHƯNG nếu 1 Lệnh SX
   // (điều độ, b_wo) còn chọn được lại trỏ tới đúng lệnh đó (VD lệnh đã đạt sản lượng kế hoạch
   // nhưng Lệnh SX của nó chưa đóng, vẫn tạo thêm mẻ được — backend create_batch không chặn theo
@@ -3064,11 +3066,12 @@ VIEWS.batchtanks = async function () {
     GET("/batch-tanks"), GET("/batches"), GET("/batch-tanks/available-lines").catch(() => []),
     GET("/products").catch(() => [])]);
   const productByIdBT = Object.fromEntries(productsBT.map(p => [p.product_id, p]));
+  // GET /batch-tanks đã trả kèm batch_ids ngay trong mỗi tank (xem services/batch_pipeline.py::
+  // _tank_out) — đọc thẳng từ `tanks`, KHÔNG tự gọi riêng GET /batch-tanks/{id}/batches cho TỪNG
+  // tank nữa (N+1 — trước đây dù đã chạy song song (Promise.all) vẫn tốn thêm đúng N lượt
+  // round-trip, càng nhiều lô lên men càng chậm rõ rệt; audit hiệu năng 2026-12-02).
   const usedBatchIds = new Set();
-  // Gọi song song (Promise.all) thay vì tuần tự từng tank — càng nhiều lô lên men càng chậm
-  // rõ rệt nếu chờ lần lượt (mỗi request 1 vòng round-trip riêng).
-  const tankBatchLists = await Promise.all(tanks.map(t => GET(`/batch-tanks/${t.tank_id}/batches`)));
-  tankBatchLists.forEach(r => r.batch_ids.forEach(id => usedBatchIds.add(id)));
+  tanks.forEach(t => (t.batch_ids || []).forEach(id => usedBatchIds.add(id)));
   const freeBatches = batches.filter(b => !usedBatchIds.has(b.batch_id));
   const batchOpts = freeBatches.map(b =>
     `<label style="display:block"><input type="checkbox" class="bt-pick-batch" value="${b.batch_id}"/> ${esc(b.batch_code)} — ${badge(b.state)} ${b.actual_qty != null ? b.actual_qty : `(KH ${b.planned_qty}, chưa nấu xong)`} ${esc(b.uom || "")}</label>`).join("")
