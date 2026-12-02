@@ -2979,19 +2979,29 @@ def undo_transfer_px_request(db: Session, request_id: str, user: User) -> dict:
     return _transfer_px_request_dict(req)
 
 
-def _kcpx_can_edit(db: Session, req: TransferKcPxRequest) -> bool:
+def _kcpx_can_edit(db: Session, req: TransferKcPxRequest, lot_status_bulk: dict = None) -> bool:
     """`can_edit` hiện ở FE (nút Sửa/Xóa, mirror sang_ngang's can_edit) — True khi còn pending VÀ
     (đề nghị này không bắt qua KCS HOẶC lô còn đang "Chờ KCS duyệt"), xem _assert_kcpx_editable.
-    Tra theo req.require_kcs (quyết định GỐC lúc tạo) — không suy lại từ material mỗi lần đọc."""
+    Tra theo req.require_kcs (quyết định GỐC lúc tạo) — không suy lại từ material mỗi lần đọc.
+
+    `lot_status_bulk` (tùy chọn, {lot_id: status}) — list_transfer_kcpx_requests tự tải HÀNG LOẠT
+    1 lần cho cả trang thay vì mỗi phiếu 1 truy vấn riêng qua db.get (audit hiệu năng 2026-12-02,
+    cùng lớp lỗi N+1 đã sửa ở _sang_ngang_dict/list_sang_ngang_requests)."""
     if req.status != "pending":
         return False
-    lot = db.get(MaterialLot, req.lot_id)
-    if not lot:
-        return False
-    return not (req.require_kcs and lot.status != LotStatus.ON_HOLD.value)
+    if lot_status_bulk is not None:
+        status = lot_status_bulk.get(req.lot_id)
+        if status is None:
+            return False
+    else:
+        lot = db.get(MaterialLot, req.lot_id)
+        if not lot:
+            return False
+        status = lot.status
+    return not (req.require_kcs and status != LotStatus.ON_HOLD.value)
 
 
-def _transfer_kcpx_dict(db: Session, req: TransferKcPxRequest) -> dict:
+def _transfer_kcpx_dict(db: Session, req: TransferKcPxRequest, lot_status_bulk: dict = None) -> dict:
     return {"request_id": req.request_id, "request_code": req.request_code, "lot_id": req.lot_id,
             "quantity": req.quantity, "uom": req.uom, "reason": req.reason, "status": req.status,
             "movement_id": req.movement_id, "workshop_location_id": req.workshop_location_id,
@@ -3000,7 +3010,8 @@ def _transfer_kcpx_dict(db: Session, req: TransferKcPxRequest) -> dict:
             "created_by": req.created_by, "created_at": req.created_at,
             "approved_by": req.approved_by, "approved_at": req.approved_at,
             "rejected_by": req.rejected_by, "rejected_at": req.rejected_at,
-            "reject_reason": req.reject_reason, "can_edit": _kcpx_can_edit(db, req)}
+            "reject_reason": req.reject_reason,
+            "can_edit": _kcpx_can_edit(db, req, lot_status_bulk)}
 
 
 def _get_transfer_kcpx_request(db, request_id) -> TransferKcPxRequest:
@@ -3103,7 +3114,10 @@ def list_transfer_kcpx_requests(db: Session, status: str = None, limit: int = 50
     if status:
         stmt = stmt.where(TransferKcPxRequest.status == status)
     rows = db.execute(stmt).scalars().all()
-    return [_transfer_kcpx_dict(db, r) for r in rows]
+    lot_ids = [r.lot_id for r in rows]
+    lot_status_bulk = dict(execute_in_chunks(db, lambda chunk: select(
+        MaterialLot.lot_id, MaterialLot.status).where(MaterialLot.lot_id.in_(chunk)), lot_ids)) if lot_ids else {}
+    return [_transfer_kcpx_dict(db, r, lot_status_bulk) for r in rows]
 
 
 def approve_transfer_kcpx_request(db: Session, request_id: str, workshop_location_id: str,
