@@ -632,6 +632,53 @@ def test_fulfill_all_lines_skip_reason_shows_real_available_quantity(
                headers=thukho_h, json={})
 
 
+def test_list_requests_company_stock_as_of_bulk_differs_correctly_per_requested_date(
+        client, admin_h, thukho_h, vanhanh_h):
+    """Yêu cầu người dùng 2026-12-02 (audit hiệu năng: GET /warehouse/requests mất 26s/175 phiếu
+    production, root cause: cột "Tồn kho công ty tại ngày đề nghị" tự gọi lại hàm full-company-scan
+    cho TỪNG dòng/phiếu). Sau khi gộp thành _stock_at_company_as_of_bulk (1 lần quét/trang), vẫn
+    phải tính ĐÚNG RIÊNG cho từng phiếu dù 2 phiếu có "Ngày đề nghị nhận kho" KHÁC NHAU (không bị
+    lẫn/cache sai giữa các mốc) — không có test nào cho trường `company_stock_as_of` qua endpoint
+    list trước đây."""
+    from datetime import timedelta
+    from app.common import utcnow
+
+    mat_id = _create_material(client, admin_h, "ASOF-BULK-LIST-MAT")
+    now = utcnow()
+    t1 = now - timedelta(days=10)
+    # Lô 1 (20kg) nhập lùi ngày t1; lô 2 (15kg) nhập lùi ngày t2 (sau t1) -> tồn tính đến 2 mốc
+    # "Ngày đề nghị nhận kho" KHÁC NHAU (trước/sau khi lô 2 về) phải ra 2 số liệu khác nhau.
+    r_old = client.post("/api/warehouse/receive", headers=thukho_h,
+                        json={"lot_code": "LOT-ASOFBULK-A", "material_id": mat_id, "quantity": 20,
+                             "uom": "kg", "location": "Kho công ty", "received_at": t1.isoformat()})
+    assert r_old.status_code == 200, r_old.text
+    t2 = now - timedelta(days=5)
+    r_new = client.post("/api/warehouse/receive", headers=thukho_h,
+                        json={"lot_code": "LOT-ASOFBULK-B", "material_id": mat_id, "quantity": 15,
+                             "uom": "kg", "location": "Kho công ty", "received_at": t2.isoformat()})
+    assert r_new.status_code == 200, r_new.text
+
+    date_before_lot_b = (t1 + timedelta(days=1)).isoformat()   # chỉ thấy lô A (20kg)
+    date_after_lot_b = (t2 + timedelta(days=1)).isoformat()    # thấy cả A+B (35kg)
+    req_a = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                        json={"lines": [{"material_id": mat_id, "quantity": 5, "uom": "kg"}],
+                             "requested_receipt_date": date_before_lot_b}).json()
+    req_b = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                        json={"lines": [{"material_id": mat_id, "quantity": 5, "uom": "kg"}],
+                             "requested_receipt_date": date_after_lot_b}).json()
+
+    listed = client.get("/api/warehouse/requests", headers=thukho_h).json()
+    row_a = next(x for x in listed if x["request_id"] == req_a["request_id"])
+    row_b = next(x for x in listed if x["request_id"] == req_b["request_id"])
+    assert row_a["lines"][0]["company_stock_as_of"] == 20
+    assert row_b["lines"][0]["company_stock_as_of"] == 35
+
+    client.post(f"/api/warehouse/requests/{req_a['request_id']}/lines/{req_a['lines'][0]['line_id']}/reject",
+               headers=thukho_h, json={})
+    client.post(f"/api/warehouse/requests/{req_b['request_id']}/lines/{req_b['lines'][0]['line_id']}/reject",
+               headers=thukho_h, json={})
+
+
 def test_fulfill_blocked_by_earlier_dated_request_not_yet_processed(
         client, admin_h, thukho_h, vanhanh_h):
     """Yêu cầu người dùng 2026-09-19: "duyệt cả phiếu hay duyệt từng vật tư ... phải dựa vào ngày

@@ -6528,7 +6528,11 @@ function openMaterialLotsModal(matLabel, lots) {
 // riêng theo nghiệp vụ (nhap/obal/xtdn/sng/tudo/dc/tra) cho gọn, nhưng tất cả vẫn cần chung 1
 // bộ dữ liệu (lots/materials/requests/...) nên giữ đúng nguyên logic fetch+tính toán cũ, chỉ
 // tách ra thành hàm dùng chung để mỗi tab tự gọi khi cần, tránh phải viết lại/duy trì 2 nơi.
-async function loadGiaoData() {
+// `needAsOf`: CHỈ tính true khi gọi từ tab "Xuất theo đề nghị" (sec==="xtdn") — đây là phần
+// NẶNG NHẤT của hàm (trước đây tính LUÔN, bất kể tab nào đang mở, dù chỉ "xtdn" thật sự dùng tới
+// asOfLotsByDate — audit hiệu năng 2026-12-02: các tab khác (Xuất sang ngang/Xuất tự do/Điều
+// chuyển/Hoàn trả NCC/Nhập kho/Nhập tồn đầu) bị trả giá oan cho việc tính toán chúng không cần).
+async function loadGiaoData(needAsOf = false) {
   const [lotsAvail, mats, allLots, allRequestsFull, freeIssues, pxRequests, factoryLocationsGiao, factoryTransfers, supplierReturns, suppliers, receiptsRaw, sangNgangRequests, qcReqIdsGiao, matLocsGiao, kcpxRequests] = await Promise.all([
     // "Xuất tự do"/"Hoàn trả NCC" (dùng lotsAvail) chỉ thao tác lô Kho công ty — lọc hẳn
     // location="Kho công ty" (xem comment module ở trên). "allLots" thì KHÔNG lọc theo kho vì
@@ -6652,12 +6656,23 @@ async function loadGiaoData() {
   // (/warehouse/stock/as-of/lots, đã có sẵn cho "Kho phân xưởng > Xem tồn kho > Chỉ 1 ngày")
   // cho TỪNG mốc "Ngày đề nghị nhận kho" khác nhau đang có dòng pending, CHỈ 1 LẦN mỗi mốc (nhiều
   // phiếu/dòng trùng ngày dùng chung) — asOfLotsByDate[date] = danh sách lô ĐÚNG TẠI NGÀY ĐÓ.
-  const pendingReceiptDates = [...new Set(allRequests
-    .filter(r => r.requested_receipt_date && r.lines.some(l => l.status === "pending"))
-    .map(r => r.requested_receipt_date))];
-  const asOfLotsEntries = await Promise.all(pendingReceiptDates.map(async (d) =>
-    [d, await GET(`/warehouse/stock/as-of/lots?as_of=${encodeURIComponent(d)}&location=${encodeURIComponent("Kho công ty")}`)]));
-  const asOfLotsByDate = Object.fromEntries(asOfLotsEntries);
+  // Dùng API GỘP (/stock/as-of/lots-bulk, CHỈ quét lịch sử của các vật tư đang pending, 1 LẦN
+  // DUY NHẤT cho cả trang) thay vì gọi /stock/as-of/lots riêng cho TỪNG mốc — trước đây mỗi mốc
+  // 1 request song song (Promise.all) nhưng backend tự quét lại TOÀN BỘ lịch sử CẢ NHÀ MÁY mỗi
+  // lần, 28 phiếu ≈ 28 mốc khác nhau (gần như không phiếu nào trùng "Ngày đề nghị nhận kho") ≈
+  // 28 lần quét full-company, mỗi lần ~10s (audit hiệu năng 2026-12-02).
+  let asOfLotsByDate = {};
+  if (needAsOf) {
+    const pendingLines = allRequests
+      .filter(r => r.requested_receipt_date)
+      .flatMap(r => r.lines.filter(l => l.status === "pending").map(l => ({ date: r.requested_receipt_date, materialId: l.material_id })));
+    const pendingReceiptDates = [...new Set(pendingLines.map(p => p.date))];
+    const pendingMaterialIds = [...new Set(pendingLines.map(p => p.materialId))];
+    if (pendingReceiptDates.length && pendingMaterialIds.length) {
+      asOfLotsByDate = await GET(`/warehouse/stock/as-of/lots-bulk?as_of_dates=${encodeURIComponent(pendingReceiptDates.join(","))}` +
+        `&material_ids=${encodeURIComponent(pendingMaterialIds.join(","))}&location=${encodeURIComponent("Kho công ty")}`);
+    }
+  }
   WH_CACHE.asOfLotsByDate = asOfLotsByDate;
   return { lotsAvail, mats, allLots, allRequestsFull, freeIssues, pxRequests, factoryLocationsGiao, factoryTransfers,
     asOfLotsByDate,
@@ -6901,7 +6916,7 @@ VIEWS.warehouse_kc = async function () {
         ${movementHistoryBlockHtml("obal")}
       </div>`;
   } else if (sec === "xtdn") {
-    const { allRequests, matByIdGiao, lotByIdGiao, canFulfillGiao, allLots, asOfLotsByDate } = await loadGiaoData();
+    const { allRequests, matByIdGiao, lotByIdGiao, canFulfillGiao, allLots, asOfLotsByDate } = await loadGiaoData(true);
     body = `<div class="panel"><h2>Xuất theo số phiếu đề nghị <span class="muted">(${allRequests.length} phiếu đang chờ)</span></h2>
         <div class="muted" style="margin-bottom:6px">Mỗi phiếu hiện đầy đủ danh mục vật tư đã đề nghị — bấm "Duyệt cả phiếu" để xuất
           toàn bộ 1 lần (SL đề nghị đã được chặn không vượt tồn kho công ty từ lúc tạo phiếu), hoặc xử lý riêng từng dòng.</div>

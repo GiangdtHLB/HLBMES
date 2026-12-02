@@ -1023,6 +1023,211 @@ def _lot_balances_as_of(db: Session, as_of) -> tuple[dict[str, float], dict[str,
     return balances, locations
 
 
+def _as_aware(dt):
+    """Chuẩn hoá datetime naive -> aware (coi naive = UTC, mirror cách _nau_consume_as_of xử lý
+    as_of) — dùng làm khoá dict thống nhất giữa các as_of truyền vào từ nhiều nguồn khác nhau
+    (query param HTTP naive vs cột UTCDateTime() aware)."""
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=utcnow().tzinfo)
+
+
+def _compute_lot_balances(movement_rows, origin_by_movement, nau_entries, orphan_lots,
+                          moved_lot_ids_alltime) -> tuple[dict[str, float], dict[str, str]]:
+    """Phần TÍNH TOÁN thuần (không truy vấn DB) của _lot_balances_as_of — mirror Y HỆT logic của
+    hàm đó (cùng cách diễn giải dấu từng loại giao dịch), tách riêng để dùng lại được cho
+    `_lot_balances_as_of_bulk` (tính NHIỀU mốc as_of từ 1 lần tải dữ liệu, xem hàm đó) mà không
+    phải lặp lại/diễn giải lại logic — tránh lệch nhau giữa 2 nơi (rủi ro thực tế: tự tay suy diễn
+    lại logic dễ sai, xem audit hiệu năng 2026-12-02).
+
+    `movement_rows`: StockMovement ĐÃ LỌC SẴN theo đúng 1 mốc as_of (ts <= as_of), sắp theo
+    ts/created_at tăng dần. `nau_entries`: [(lô, SL)] cấp liệu Nấu ĐÃ LỌC SẴN theo as_of đó.
+    `orphan_lots`: MaterialLot KHÔNG có StockMovement nào (bất kể thời điểm) ĐÃ LỌC SẴN theo
+    created_at <= as_of đó. `moved_lot_ids_alltime`: set lot_id CÓ StockMovement, tính trên TOÀN
+    BỘ lịch sử (không giới hạn as_of) — mirror đúng `moved_lot_ids` gốc."""
+    balances: dict[str, float] = {}
+    locations: dict[str, str] = {}
+    for r in movement_rows:
+        movement_id, lot_id, mtype, qty, loc_from, loc_to = (
+            r.movement_id, r.lot_id, r.movement_type, r.quantity, r.location_from, r.location_to)
+        if mtype in ("receipt", "return"):
+            balances[lot_id] = balances.get(lot_id, 0.0) + qty
+            if loc_to:
+                locations[lot_id] = loc_to
+        elif mtype == "issue":
+            balances[lot_id] = balances.get(lot_id, 0.0) - qty
+        elif mtype == "transfer":
+            origin_id = origin_by_movement.get(movement_id)
+            if origin_id:
+                balances[lot_id] = balances.get(lot_id, 0.0) + qty
+                balances[origin_id] = balances.get(origin_id, 0.0) - qty
+            if loc_to:
+                locations[lot_id] = loc_to
+        elif mtype == "adjust":
+            if loc_to and not loc_from:
+                balances[lot_id] = balances.get(lot_id, 0.0) + qty
+            elif loc_from and not loc_to:
+                balances[lot_id] = balances.get(lot_id, 0.0) - qty
+    for lot, qty in nau_entries:
+        if lot.lot_id in moved_lot_ids_alltime:
+            balances[lot.lot_id] = balances.get(lot.lot_id, 0.0) - qty
+    for lot in orphan_lots:
+        if lot.quantity:
+            balances[lot.lot_id] = balances.get(lot.lot_id, 0.0) + lot.quantity
+            if lot.location:
+                locations[lot.lot_id] = lot.location
+    return balances, locations
+
+
+def _nau_consume_as_of_bulk(db: Session, material_ids, max_as_of) -> list[tuple["MaterialLot", float, object]]:
+    """Mirror `_nau_consume_as_of` nhưng (1) CHỈ xét lô thuộc `material_ids` (2) trả kèm "ngày
+    hiệu lực" của từng lượt cấp liệu thay vì tự lọc theo 1 as_of duy nhất — để
+    `_lot_balances_as_of_bulk` tự cắt theo TỪNG mốc as_of khác nhau trên CÙNG 1 lần tải này."""
+    if not material_ids:
+        return []
+    max_as_of = _as_aware(max_as_of)
+    lot_ids = {r[0] for r in execute_in_chunks(db, lambda chunk: select(MaterialLot.lot_id).where(
+        MaterialLot.material_id.in_(chunk)), list(material_ids))}
+    if not lot_ids:
+        return []
+    edges = execute_in_chunks(db, lambda chunk: select(GenealogyEdge).where(
+        GenealogyEdge.to_type == "batch", GenealogyEdge.from_type == "lot",
+        GenealogyEdge.relation == GenealogyRelation.CONSUME.value,
+        GenealogyEdge.from_id.in_(chunk)), list(lot_ids), scalars=True)
+    if not edges:
+        return []
+    batch_ids = list({e.to_id for e in edges})
+    start_at_by_batch = dict(execute_in_chunks(db, lambda chunk: select(
+        BatchExecution.batch_id, BatchExecution.start_at).where(
+        BatchExecution.batch_id.in_(chunk)), batch_ids))
+    lots = {l.lot_id: l for l in execute_in_chunks(db, lambda chunk: select(MaterialLot).where(
+        MaterialLot.lot_id.in_(chunk)), list({e.from_id for e in edges}), scalars=True)}
+    out = []
+    for e in edges:
+        if not e.quantity:
+            continue
+        lot = lots.get(e.from_id)
+        if not lot:
+            continue
+        effective = start_at_by_batch.get(e.to_id) or e.event_time
+        if _as_aware(effective) <= max_as_of:
+            out.append((lot, e.quantity, _as_aware(effective)))
+    return out
+
+
+def _lot_balances_as_of_bulk(db: Session, material_ids, as_of_dates: list) -> dict:
+    """{as_of (đúng giá trị đã truyền trong `as_of_dates`): (balances, locations)} — mirror
+    `_lot_balances_as_of` nhưng (1) CHỈ quét lịch sử của `material_ids` (không phải toàn nhà máy)
+    (2) tính cho NHIỀU `as_of_dates` từ 1 LẦN TẢI DỮ LIỆU duy nhất, thay vì gọi lại DB cho mỗi mốc
+    — dùng khi cần tồn-theo-ngày cho NHIỀU mốc khác nhau cùng lúc (VD mỗi phiếu "Xuất theo đề
+    nghị" có 1 "Ngày đề nghị nhận kho" riêng, gần như không phiếu nào trùng ngày) (audit hiệu năng
+    2026-12-02: GET /warehouse/requests mất 26s/175 phiếu + FE gọi 29 lần /stock/as-of/lots riêng
+    — cả 2 đều do gọi lặp lại hàm full-company-scan cho từng mốc).
+
+    CHỈ DÙNG ĐỂ HIỂN THỊ (cột "Tồn tại ngày đề nghị", dropdown chọn lô) — KHÔNG dùng cho các chỗ
+    CHẶN nghiệp vụ (fulfill_request_line/fulfill_all_lines/create_request/update_request...),
+    những nơi đó vẫn giữ nguyên `_lot_balances_as_of`/`lot_on_hand_as_of` gốc (đã kiểm chứng ổn
+    định lâu nay, không đổi hành vi nghiệp vụ đã chạy đúng) — tách bulk riêng để giảm rủi ro ảnh
+    hưởng các quyết định chặn/cho xuất đang hoạt động đúng."""
+    material_ids = set(material_ids)
+    norm_dates = [_as_aware(d) for d in as_of_dates]
+    distinct_dates = sorted(set(norm_dates))
+    if not distinct_dates or not material_ids:
+        return dict(zip(as_of_dates, [({}, {})] * len(as_of_dates)))
+    max_as_of = distinct_dates[-1]
+    origin_by_movement = dict(db.execute(select(GenealogyEdge.movement_id, GenealogyEdge.from_id).where(
+        GenealogyEdge.from_type == "lot", GenealogyEdge.to_type == "lot",
+        GenealogyEdge.relation == GenealogyRelation.SPLIT.value,
+        GenealogyEdge.source_event == "transfer",
+        GenealogyEdge.movement_id.isnot(None))).all())
+    all_rows = execute_in_chunks(db, lambda chunk: select(StockMovement).where(
+        StockMovement.material_id.in_(chunk), StockMovement.ts <= max_as_of,
+        StockMovement.lot_id.isnot(None)
+    ).order_by(StockMovement.ts.asc(), StockMovement.created_at.asc()), list(material_ids), scalars=True)
+    all_rows.sort(key=lambda r: (r.ts, r.created_at))
+    moved_lot_ids_alltime = {r[0] for r in execute_in_chunks(db, lambda chunk: select(
+        StockMovement.lot_id).where(StockMovement.material_id.in_(chunk),
+                                    StockMovement.lot_id.isnot(None)).distinct(), list(material_ids))}
+    all_nau = _nau_consume_as_of_bulk(db, material_ids, max_as_of)
+    all_nau.sort(key=lambda t: t[2])
+    all_lots_for_materials = execute_in_chunks(db, lambda chunk: select(MaterialLot).where(
+        MaterialLot.material_id.in_(chunk), MaterialLot.lot_type == "material"),
+        list(material_ids), scalars=True)
+    all_orphans = [l for l in all_lots_for_materials if l.lot_id not in moved_lot_ids_alltime]
+    all_orphans.sort(key=lambda l: l.created_at)
+
+    result_by_norm: dict = {}
+    for d in distinct_dates:
+        movement_rows_d = [r for r in all_rows if r.ts <= d]
+        nau_entries_d = [(lot, qty) for lot, qty, eff in all_nau if eff <= d]
+        orphan_lots_d = [l for l in all_orphans if _as_aware(l.created_at) <= d]
+        result_by_norm[d] = _compute_lot_balances(
+            movement_rows_d, origin_by_movement, nau_entries_d, orphan_lots_d, moved_lot_ids_alltime)
+    return {orig: result_by_norm[norm] for orig, norm in zip(as_of_dates, norm_dates)}
+
+
+def lot_on_hand_as_of_bulk(db: Session, material_ids, as_of_dates: list, location: str = None) -> dict:
+    """{as_of: [...lô...]} — mirror `lot_on_hand_as_of` nhưng cho NHIỀU `as_of_dates` + CHỈ quét
+    lịch sử của `material_ids`, dùng `_lot_balances_as_of_bulk` (xem cảnh báo phạm vi ở đó: CHỈ
+    DÙNG ĐỂ HIỂN THỊ)."""
+    balances_by_date = _lot_balances_as_of_bulk(db, material_ids, as_of_dates)
+    loc_matches = _asof_loc_matcher(location)
+    all_lot_ids: set = set()
+    for balances, _locs in balances_by_date.values():
+        all_lot_ids.update(lid for lid, q in balances.items() if q > 1e-6)
+    lots = {l.lot_id: l for l in execute_in_chunks(db, lambda chunk: select(MaterialLot).where(
+        MaterialLot.lot_id.in_(chunk)), list(all_lot_ids), scalars=True)} if all_lot_ids else {}
+    mat_ids = {l.material_id for l in lots.values() if l.material_id}
+    mats = {m.material_id: m for m in db.execute(
+        select(Material).where(Material.material_id.in_(mat_ids))).scalars().all()} if mat_ids else {}
+    out_by_date = {}
+    for as_of, (balances, locations) in balances_by_date.items():
+        lot_ids = [lid for lid, q in balances.items() if q > 1e-6 and loc_matches(locations.get(lid))]
+        out = []
+        for lot_id in lot_ids:
+            lot = lots.get(lot_id)
+            if not lot:
+                continue
+            mat = mats.get(lot.material_id)
+            out.append({"lot_id": lot.lot_id, "lot_code": lot.lot_code, "material_id": lot.material_id,
+                        "material_code": mat.code if mat else lot.material_id, "material_name": mat.name if mat else "",
+                        "quantity": round(balances[lot_id], 4), "uom": lot.uom, "created_at": lot.created_at,
+                        "location": locations.get(lot_id) or lot.location})
+        out_by_date[as_of] = sorted(out, key=lambda x: (x["material_code"] or "", x["lot_code"] or ""))
+    return out_by_date
+
+
+def _stock_at_company_as_of_bulk(db: Session, pairs: list[tuple[str, object]]) -> dict:
+    """{(material_id, as_of): tổng tồn Kho công ty tính đến as_of} cho DANH SÁCH (material_id,
+    as_of) cần — dùng cho cột "Tồn kho công ty tại ngày đề nghị" ở list_requests, 1 lần quét dữ
+    liệu (scoped theo material_ids xuất hiện trong `pairs`) thay vì gọi `_stock_at_company_as_of`
+    riêng cho TỪNG dòng/phiếu (audit hiệu năng 2026-12-02: GET /warehouse/requests mất 26s/175
+    phiếu vì gần như phiếu nào cũng có "Ngày đề nghị nhận kho" khác nhau, cache theo as_of trùng
+    hệt gần như vô dụng)."""
+    if not pairs:
+        return {}
+    material_ids = {p[0] for p in pairs}
+    as_of_dates = [p[1] for p in pairs]
+    balances_by_date = _lot_balances_as_of_bulk(db, material_ids, as_of_dates)
+    all_lot_ids: set = set()
+    for balances, _locs in balances_by_date.values():
+        all_lot_ids.update(balances.keys())
+    lot_material = {}
+    if all_lot_ids:
+        rows = execute_in_chunks(db, lambda chunk: select(MaterialLot.lot_id, MaterialLot.material_id).where(
+            MaterialLot.lot_id.in_(chunk)), list(all_lot_ids))
+        lot_material = dict(rows)
+    loc_matches = _asof_loc_matcher("Kho công ty")
+    out = {}
+    for mat_id, as_of in pairs:
+        balances, locations = balances_by_date.get(as_of, ({}, {}))
+        # q > 1e-6: mirror lot_on_hand_as_of (chỉ tính lô còn dư dương) — _stock_at_company_as_of
+        # gốc luôn CỘNG DỒN qua lot_on_hand_as_of (đã tự lọc sẵn điều kiện này), không sum thẳng
+        # balances thô.
+        total = sum(q for lid, q in balances.items()
+                   if q > 1e-6 and lot_material.get(lid) == mat_id and loc_matches(locations.get(lid)))
+        out[(mat_id, as_of)] = round(total, 4)
+    return out
+
+
 def lot_on_hand_as_of(db: Session, as_of, location: str = None) -> list[dict]:
     """Tồn theo LÔ tính đến hết 1 ngày trong quá khứ — dùng cho Kho phân xưởng "Xem tồn kho"
     (liệt kê từng lô). Chỉ trả lô có số dư dựng lại > 0 (coi như "đã tồn tại" ở thời điểm đó),
@@ -1551,17 +1756,23 @@ def _lock_lot(db, lot_id):
 # 1 phiếu (MaterialRequest) có thể gồm nhiều dòng vật tư khác nhau (MaterialRequestLine);
 # mỗi dòng xử lý duyệt/từ chối độc lập vì mỗi vật tư cần chọn lô riêng.
 
-def _line_dict(db: Session, line: MaterialRequestLine, requested_receipt_date=None, cache: dict = None) -> dict:
+def _line_dict(db: Session, line: MaterialRequestLine, requested_receipt_date=None, cache: dict = None,
+               stock_as_of_bulk: dict = None, lot_codes_bulk: dict = None) -> dict:
     # fulfilled_lot_id/fulfilled_qty chỉ giữ lô CUỐI CÙNG đã dùng (schema cũ, 1 dòng = 1 lô) —
     # từ khi fulfill_all_lines hỗ trợ tách 1 dòng thành NHIỀU lô theo FIFO (yêu cầu người dùng
     # 2026-09-18, xem fulfill_all_lines), danh sách ĐẦY ĐỦ các lô thực đã dùng cho dòng này lấy
     # lại từ StockMovement (mỗi lượt transfer() đều ghi request_line_id) thay vì đổi schema.
-    lot_codes = []
-    if line.status == "fulfilled":
-        lot_codes = [r[0] for r in db.execute(
-            select(StockMovement.lot_code).where(
-                StockMovement.request_line_id == line.line_id, StockMovement.movement_type == "transfer")
-            .order_by(StockMovement.created_at)).all()]
+    # `lot_codes_bulk` (tùy chọn, {line_id: [lot_code,...]}) — list_requests tự tải HÀNG LOẠT 1
+    # lần cho mọi dòng fulfilled thay vì mỗi dòng 1 truy vấn riêng (audit hiệu năng 2026-12-02).
+    if lot_codes_bulk is not None:
+        lot_codes = lot_codes_bulk.get(line.line_id, [])
+    else:
+        lot_codes = []
+        if line.status == "fulfilled":
+            lot_codes = [r[0] for r in db.execute(
+                select(StockMovement.lot_code).where(
+                    StockMovement.request_line_id == line.line_id, StockMovement.movement_type == "transfer")
+                .order_by(StockMovement.created_at)).all()]
     # "Tồn kho công ty (tại ngày đề nghị)" — hiển thị đúng con số dùng để chặn tạo/sửa phiếu
     # (_stock_at_company_as_of/_stock_at_company), để người dùng thấy TRƯỚC khi bấm lưu thay vì
     # chỉ biết qua thông báo lỗi (yêu cầu người dùng 2026-09-23: "thêm cho tôi 1 cột tồn kho tại
@@ -1569,8 +1780,17 @@ def _line_dict(db: Session, line: MaterialRequestLine, requested_receipt_date=No
     # — truyền qua để tái dùng kết quả dựng lại tồn kho giữa nhiều dòng/phiếu CÙNG 1
     # requested_receipt_date thay vì quét lại toàn bộ StockMovement mỗi dòng (2026-10-01, audit
     # hiệu năng "Xuất theo đề nghị" — 46 phiếu × nhiều dòng/phiếu từng mất >20s vì gọi lặp lại).
-    company_stock_as_of = (_stock_at_company_as_of(db, line.material_id, requested_receipt_date, cache)
-                           if requested_receipt_date is not None else _stock_at_company(db, line.material_id))
+    # `stock_as_of_bulk` (tùy chọn, {(material_id, requested_receipt_date): tồn}) — list_requests
+    # tự tính HÀNG LOẠT qua _stock_at_company_as_of_bulk (CHỈ quét lịch sử vật tư liên quan, 1 lần
+    # cho CẢ TRANG) thay vì gọi _stock_at_company_as_of quét TOÀN NHÀ MÁY riêng cho từng dòng/phiếu
+    # — root cause GET /warehouse/requests mất 26s/175 phiếu (audit hiệu năng 2026-12-02, gần như
+    # không phiếu nào trùng "Ngày đề nghị nhận kho" nên `cache` theo as_of trùng hệt gần như vô
+    # dụng ở quy mô đó).
+    if stock_as_of_bulk is not None and requested_receipt_date is not None:
+        company_stock_as_of = stock_as_of_bulk.get((line.material_id, requested_receipt_date))
+    else:
+        company_stock_as_of = (_stock_at_company_as_of(db, line.material_id, requested_receipt_date, cache)
+                               if requested_receipt_date is not None else _stock_at_company(db, line.material_id))
     return {"line_id": line.line_id, "request_id": line.request_id, "seq": line.seq,
             "material_id": line.material_id, "quantity": line.quantity, "uom": line.uom,
             "preferred_lot_id": line.preferred_lot_id, "status": line.status,
@@ -1594,18 +1814,27 @@ def _source_label(db: Session, source_type: str, source_id: str) -> Optional[str
     return None
 
 
-def _request_dict(db: Session, req: MaterialRequest, lines: list[MaterialRequestLine], cache: dict = None) -> dict:
+def _request_dict(db: Session, req: MaterialRequest, lines: list[MaterialRequestLine], cache: dict = None,
+                  source_label_bulk: dict = None, stock_as_of_bulk: dict = None, lot_codes_bulk: dict = None) -> dict:
     # `cache`: dict dùng chung cho _stock_at_company_as_of (mặc định tự tạo riêng cho phiếu này
     # nếu không được truyền sẵn — MỌI dòng của CÙNG 1 phiếu luôn cùng 1 requested_receipt_date,
     # nên dựng lại tồn kho 1 lần là đủ cho cả phiếu thay vì lặp lại theo từng dòng).
     if cache is None:
         cache = {}
+    # `source_label_bulk` (tùy chọn, {(source_type, source_id): nhãn}) — list_requests tự tải
+    # HÀNG LOẠT BrewOrder/BatchFilterOrder 1 lần cho CẢ TRANG thay vì mỗi phiếu 1 truy vấn riêng
+    # qua _source_label (audit hiệu năng 2026-12-02 — hầu hết phiếu đều gắn Lệnh nấu).
+    if source_label_bulk is not None:
+        source_label = source_label_bulk.get((req.source_type, req.source_id))
+    else:
+        source_label = _source_label(db, req.source_type, req.source_id)
     return {"request_id": req.request_id, "request_code": req.request_code, "note": req.note,
             "requested_by": req.requested_by, "requested_at": req.requested_at,
             "requested_receipt_date": req.requested_receipt_date,
             "source_type": req.source_type, "source_id": req.source_id,
-            "source_label": _source_label(db, req.source_type, req.source_id),
-            "lines": [_line_dict(db, l, req.requested_receipt_date, cache) for l in sorted(lines, key=lambda l: l.seq)]}
+            "source_label": source_label,
+            "lines": [_line_dict(db, l, req.requested_receipt_date, cache, stock_as_of_bulk, lot_codes_bulk)
+                     for l in sorted(lines, key=lambda l: l.seq)]}
 
 
 def _stock_at_company(db: Session, material_id: str) -> float:
@@ -1832,18 +2061,57 @@ def list_requests(db: Session, status: str = None, limit: int = 500, offset: int
     lines_by_request: dict[str, list] = {}
     for l in all_lines:
         lines_by_request.setdefault(l.request_id, []).append(l)
-    # 1 cache DÙNG CHUNG cho cả trang (không phải riêng từng phiếu) — nhiều phiếu khác nhau
-    # thường trùng NGUYÊN "Ngày đề nghị nhận kho" (VD cùng khai theo giờ chốt ca/giờ duyệt lệnh
-    # nấu), nên gộp cache ở đây tái dùng được GIỮA CÁC PHIẾU, không chỉ giữa các dòng trong 1
-    # phiếu (xem _stock_at_company_as_of) — đây là chỗ quyết định hiệu năng của trang "Xuất theo
-    # đề nghị" (2026-10-01).
-    as_of_cache: dict = {}
-    out = []
+    included = []
     for h in headers:
         lines = lines_by_request.get(h.request_id, [])
         if status and not any(l.status == status for l in lines):
             continue
-        out.append(_request_dict(db, h, lines, as_of_cache))
+        included.append((h, lines))
+    # Tính HÀNG LOẠT cho CẢ TRANG (chỉ các phiếu CÒN LẠI sau lọc status) 3 thứ trước đây mỗi
+    # phiếu/dòng tự truy vấn riêng — root cause GET /warehouse/requests mất 26s/175 phiếu (audit
+    # hiệu năng 2026-12-02, mes-dma.biahalong.com): "cache DÙNG CHUNG" cũ (as_of_cache, theo đúng
+    # 1 giá trị requested_receipt_date trùng nhau) gần như vô dụng vì hầu như không phiếu nào
+    # trùng NGUYÊN giờ-phút "Ngày đề nghị nhận kho" — _stock_at_company_as_of_bulk quét lịch sử
+    # 1 LẦN cho CẢ TRANG (scoped theo đúng các vật tư liên quan), KHÔNG phụ thuộc có trùng ngày
+    # hay không.
+    stock_pairs: set = set()
+    source_pairs: set = set()
+    fulfilled_line_ids: list = []
+    for h, lines in included:
+        if h.source_type and h.source_id:
+            source_pairs.add((h.source_type, h.source_id))
+        if h.requested_receipt_date is not None:
+            for l in lines:
+                stock_pairs.add((l.material_id, h.requested_receipt_date))
+        for l in lines:
+            if l.status == "fulfilled":
+                fulfilled_line_ids.append(l.line_id)
+    stock_as_of_bulk = _stock_at_company_as_of_bulk(db, list(stock_pairs)) if stock_pairs else {}
+    source_label_bulk: dict = {}
+    # source_type chỉ có 2 giá trị hợp lệ (xem create_request) -> xử lý thẳng từng loại, không
+    # cần nhóm (groupby) tổng quát.
+    for source_type, model, pk, prefix in (("brew_order", BrewOrder, BrewOrder.brew_order_id, "Lệnh nấu "),
+                                           ("batch_filter_order", BatchFilterOrder, BatchFilterOrder.order_id, "Lệnh lọc ")):
+        ids = [sid for st, sid in source_pairs if st == source_type]
+        if not ids:
+            continue
+        orders = {getattr(o, pk.key): o for o in execute_in_chunks(
+            db, lambda chunk: select(model).where(pk.in_(chunk)), ids, scalars=True)}
+        for sid in ids:
+            order = orders.get(sid)
+            source_label_bulk[(source_type, sid)] = f"{prefix}{order.order_code}" if order else None
+    lot_codes_bulk: dict = {}
+    if fulfilled_line_ids:
+        mv_rows = execute_in_chunks(db, lambda chunk: select(
+            StockMovement.request_line_id, StockMovement.lot_code, StockMovement.created_at).where(
+            StockMovement.request_line_id.in_(chunk), StockMovement.movement_type == "transfer"),
+            fulfilled_line_ids)
+        for line_id, lot_code, created_at in sorted(mv_rows, key=lambda r: (r[0], r[2])):
+            lot_codes_bulk.setdefault(line_id, []).append(lot_code)
+    out = []
+    for h, lines in included:
+        out.append(_request_dict(db, h, lines, source_label_bulk=source_label_bulk,
+                                 stock_as_of_bulk=stock_as_of_bulk, lot_codes_bulk=lot_codes_bulk))
     return out
 
 
@@ -2931,15 +3199,22 @@ def undo_transfer_kcpx_request(db: Session, request_id: str, user: User) -> dict
     return _transfer_kcpx_dict(db, req)
 
 
-def _sang_ngang_dict(db: Session, req: SangNgangRequest) -> dict:
+def _sang_ngang_dict(db: Session, req: SangNgangRequest, received_at_bulk: dict = None) -> dict:
     # "Ngày xuất sang ngang" (received_at) = ts của StockMovement receipt GỐC (tạo lúc khai báo,
     # có thể đã khai lùi ngày qua form) — khác "Ngày lập phiếu" (created_at, luôn là lúc submit
     # form thật) — yêu cầu người dùng 2026-09-08.
+    # `received_at_bulk` (tùy chọn, {receipt_movement_id: ts}) — list_sang_ngang_requests tự tải
+    # HÀNG LOẠT 1 lần cho CẢ TRANG thay vì mỗi phiếu 1 truy vấn riêng qua db.get (audit hiệu năng
+    # 2026-12-02 — API này mất 1,4s cho ~500 phiếu, đứng thứ 2 trong các API chậm nhất module
+    # "Kho NVL công ty").
     received_at = None
     if req.receipt_movement_id:
-        mv = db.get(StockMovement, req.receipt_movement_id)
-        if mv:
-            received_at = mv.ts
+        if received_at_bulk is not None:
+            received_at = received_at_bulk.get(req.receipt_movement_id)
+        else:
+            mv = db.get(StockMovement, req.receipt_movement_id)
+            if mv:
+                received_at = mv.ts
     return {"request_id": req.request_id, "request_code": req.request_code, "lot_id": req.lot_id,
             "quantity": req.quantity, "uom": req.uom, "reason": req.reason, "status": req.status,
             "movement_id": req.movement_id, "reversed": req.reversed,
@@ -2986,7 +3261,11 @@ def list_sang_ngang_requests(db: Session, status: str = None, limit: int = 500,
     if status:
         stmt = stmt.where(SangNgangRequest.status == status)
     rows = db.execute(stmt).scalars().all()
-    return [_sang_ngang_dict(db, r) for r in rows]
+    movement_ids = [r.receipt_movement_id for r in rows if r.receipt_movement_id]
+    received_at_bulk = dict(execute_in_chunks(db, lambda chunk: select(
+        StockMovement.movement_id, StockMovement.ts).where(
+        StockMovement.movement_id.in_(chunk)), movement_ids)) if movement_ids else {}
+    return [_sang_ngang_dict(db, r, received_at_bulk) for r in rows]
 
 
 def approve_sang_ngang(db: Session, request_id: str, user: User) -> dict:
