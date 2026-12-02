@@ -9160,8 +9160,13 @@ function wireRequestBlockActions() {
     // người dùng không có cách nào tự tra ra lý do (yêu cầu người dùng 2026-09-29). Xem thêm
     // cảnh báo THƯỜNG TRỰC ngay trong bảng (requestPendingLineRowsHtml's `shortfall`).
     const skipDetail = res.skipped.map(s => {
+      // Ưu tiên material_code/material_name backend trả thẳng theo từng dòng (services/warehouse.py::
+      // fulfill_all_lines) — REQ_CACHE.matById không luôn có sẵn mọi vật tư nên trước đây có lúc
+      // rơi về in thẳng line_id (UUID) khó hiểu (yêu cầu người dùng 2026-12-02).
       const mat = REQ_CACHE.matById[s.material_id];
-      return `${mat ? mat.code : s.material_id}: ${s.reason}`;
+      const label = s.material_code ? `${s.material_code}${s.material_name ? " — " + s.material_name : ""}`
+        : (mat ? mat.code : s.material_id);
+      return `${label}: ${s.reason}`;
     }).join(" | ");
     const msg = `Đã xuất ${res.fulfilled.length} dòng sang Kho phân xưởng` +
       (res.skipped.length ? `; ${res.skipped.length} dòng cần xử lý thủ công — ${skipDetail}` : "");

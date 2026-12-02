@@ -428,7 +428,12 @@ def test_fulfill_all_lines_skips_line_needing_fifo_reason_without_blocking_other
     fa = client.post(f"/api/warehouse/requests/{req['request_id']}/fulfill-all", headers=thukho_h, json={})
     assert fa.status_code == 200, fa.text
     assert [f["line_id"] for f in fa.json()["fulfilled"]] == [ok_line_id]
-    assert [s["line_id"] for s in fa.json()["skipped"]] == [bad_line_id]
+    skipped = fa.json()["skipped"]
+    assert [s["line_id"] for s in skipped] == [bad_line_id]
+    # Yêu cầu người dùng 2026-12-02: FE trước đây in thẳng line_id (UUID) khó hiểu khi
+    # REQ_CACHE.matById thiếu entry — backend phải tự trả mã/tên vật tư kèm mỗi dòng bị bỏ qua.
+    assert skipped[0]["material_code"] == "FIFO-ALLSKIP-BAD"
+    assert skipped[0]["material_name"] == "Vật tư FIFO-ALLSKIP-BAD"
 
     listed = client.get("/api/warehouse/requests", headers=thukho_h).json()
     row = next(x for x in listed if x["request_id"] == req["request_id"])

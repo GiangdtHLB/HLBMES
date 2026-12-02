@@ -2352,6 +2352,9 @@ def fulfill_all_lines(db: Session, request_id: str, user: User,
     # DÙNG CHUNG cho cả vòng lặp để lot_on_hand_as_of chỉ quét lại StockMovement 1 LẦN cho cả
     # phiếu thay vì mỗi dòng 1 lần (2026-10-01, audit hiệu năng, cùng lớp lỗi đã sửa ở list_requests).
     asof_cache: dict = {}
+    materials_by_id = {m.material_id: m for m in db.execute(
+        select(Material).where(Material.material_id.in_({l.material_id for l in lines}))
+    ).scalars().all()}
     fulfilled, skipped = [], []
     for line in lines:
         all_avail = [c for c in db.execute(
@@ -2386,7 +2389,9 @@ def fulfill_all_lines(db: Session, request_id: str, user: User,
             if remaining > 1e-6:
                 plan = []
         if not plan:
+            mat = materials_by_id.get(line.material_id)
             skipped.append({"line_id": line.line_id, "material_id": line.material_id,
+                            "material_code": mat.code if mat else None, "material_name": mat.name if mat else None,
                             "reason": "Không đủ tồn (kể cả cộng nhiều lô) hoặc đang chờ duyệt QC — cần xử lý thủ công."})
             continue
         # Lấy oldest-first xuyên suốt nên lô ĐẦU trong plan luôn là lô cũ nhất khả dụng TÍNH ĐẾN
@@ -2399,7 +2404,9 @@ def fulfill_all_lines(db: Session, request_id: str, user: User,
         fifo_ok = _is_oldest_company_lot(db, line.material_id, plan[0][0].lot_id, as_of=ts, cache=asof_cache)
         line_reason = (reasons.get(line.line_id) or "").strip() or None
         if not fifo_ok and not line_reason:
+            mat = materials_by_id.get(line.material_id)
             skipped.append({"line_id": line.line_id, "material_id": line.material_id,
+                            "material_code": mat.code if mat else None, "material_name": mat.name if mat else None,
                             "reason": "Lô ưu tiên khác lô cũ nhất (FIFO) — thiếu lý do, cần duyệt riêng dòng này "
                                      "qua \"Xuất dòng này\" kèm lý do."})
             continue
