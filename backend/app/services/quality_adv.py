@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import Role, new_id, utcnow
+from ..common import Role, execute_in_chunks, new_id, utcnow
 from ..config import BASE_DIR
 from ..errors import DomainError, NotFoundError
 from ..models.batches import BatchExecution
@@ -99,27 +99,44 @@ def spc_chart(db: Session, parameter: str, scope_type: str = None,
     toàn bộ lịch sử. beer_type_id (tùy chọn, yêu cầu người dùng 2026-11-05: "xem theo loại bia")
     lọc thêm theo Loại bia — xem qc_catalog.scope_ids_by_beer_type() để biết cách suy từ
     scope_id/scope_type (QualityResult không lưu thẳng beer_type_id); công đoạn NVL ("lot")
-    luôn bị loại khi có bộ lọc này vì 1 lô NVL không gán được cho đúng 1 Loại bia."""
-    stmt = select(QualityResult).where(
-        QualityResult.parameter == parameter, QualityResult.value.isnot(None)
-    ).order_by(QualityResult.recorded_at)
-    if scope_type:
-        stmt = stmt.where(QualityResult.scope_type == scope_type)
+    luôn bị loại khi có bộ lọc này vì 1 lô NVL không gán được cho đúng 1 Loại bia.
+
+    Khi có `beer_type_id` VÀ không chọn riêng `scope_type` ("Tất cả công đoạn"), TRƯỚC ĐÂY gộp
+    chung TOÀN BỘ scope_id của MỌI công đoạn (batch/batch_tank/work_order/batch_filter_lot/
+    batch_pack_lot) vào 1 câu SELECT duy nhất (OR nhiều mệnh đề IN) — Loại bia phổ biến (VD
+    Sapphire) cộng dồn đủ 5 loại scope_id có thể vượt trần 2100 tham số bind của SQL Server
+    NGAY TRONG 1 CÂU, dù từng mệnh đề IN riêng lẻ còn trong ngưỡng an toàn (bug thực tế phát
+    hiện 2026-12-02: màn "QC theo công đoạn" báo lỗi "Internal Server Error" không phải JSON —
+    đúng dấu hiệu SQL Server từ chối câu lệnh ở tầng driver, không qua được tới FastAPI để trả
+    lỗi JSON tử tế; SQLite dev không bao giờ thấy lỗi này, mirror cảnh báo đã ghi trong docstring
+    scope_ids_by_beer_type()). Giờ chạy RIÊNG 1 câu SELECT cho MỖI công đoạn (tự chia mẻ qua
+    execute_in_chunks nếu công đoạn đó cũng nhiều), rồi gộp + sắp lại theo recorded_at ở Python —
+    không còn câu nào gộp nhiều mệnh đề IN lớn cùng lúc nữa."""
+    base_stmt = select(QualityResult).where(
+        QualityResult.parameter == parameter, QualityResult.value.isnot(None))
     if date_from:
-        stmt = stmt.where(QualityResult.recorded_at >= date_from)
+        base_stmt = base_stmt.where(QualityResult.recorded_at >= date_from)
     if date_to:
-        stmt = stmt.where(QualityResult.recorded_at <= date_to)
+        base_stmt = base_stmt.where(QualityResult.recorded_at <= date_to)
+
     if beer_type_id:
-        from sqlalchemy import and_, or_
         from . import qc_catalog
         allowed = qc_catalog.scope_ids_by_beer_type(db, beer_type_id)
+        scope_id_pairs = [(scope_type, allowed.get(scope_type, set()))] if scope_type else list(allowed.items())
+        rows = []
+        for st, ids in scope_id_pairs:
+            if not ids:
+                continue
+            rows.extend(execute_in_chunks(
+                db, lambda chunk, st=st: base_stmt.where(
+                    QualityResult.scope_type == st, QualityResult.scope_id.in_(chunk)),
+                list(ids), scalars=True))
+        rows.sort(key=lambda r: r.recorded_at or utcnow())
+    else:
+        stmt = base_stmt.order_by(QualityResult.recorded_at)
         if scope_type:
-            stmt = stmt.where(QualityResult.scope_id.in_(allowed.get(scope_type, set())))
-        else:
-            stmt = stmt.where(or_(*[and_(QualityResult.scope_type == st, QualityResult.scope_id.in_(ids))
-                                   for st, ids in allowed.items() if ids]) if any(allowed.values())
-                              else QualityResult.scope_id.in_([]))
-    rows = db.execute(stmt).scalars().all()
+            stmt = stmt.where(QualityResult.scope_type == scope_type)
+        rows = db.execute(stmt).scalars().all()
     values = [r.value for r in rows]
     pts = []
     cl = mean(values) if values else 0.0
