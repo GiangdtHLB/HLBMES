@@ -9123,8 +9123,30 @@ function wireRequestBlockActions() {
         : `Tổng số lượng đã nhập (${entered}) chưa đủ số lượng đề nghị (${target}) — nhập đủ hoặc dùng "+ Thêm lô khác".`, "err");
       return;
     }
-    await POST(`/warehouse/requests/${b.dataset.reqid}/lines/${lineId}/fulfill`,
-      { lots, location_to: "Kho phân xưởng" });
+    try {
+      await POST(`/warehouse/requests/${b.dataset.reqid}/lines/${lineId}/fulfill`,
+        { lots, location_to: "Kho phân xưởng" });
+    } catch (e) {
+      // Backend luôn là nguồn sự thật cuối cùng cho FIFO (xem comment updateReqSum ở trên) — tồn
+      // kho có thể đã đổi khác SAU lúc trang tải (phiếu khác vừa xuất cùng lô, hoặc "Ngày đề nghị
+      // nhận kho" lùi ngày khiến client/BE tính "lô cũ nhất" khác nhau) nên dù client thấy "✓ FIFO"
+      // (ô Lý do đang ẩn), backend vẫn có thể từ chối đúng lúc bấm — trước đây người dùng bị kẹt
+      // hẳn: không có cách nào nhập lý do vì ô bị ẩn, bấm lại vẫn y nguyên lỗi (yêu cầu người dùng
+      // 2026-12-02: "tôi xuất dòng này thủ công vẫn không được"). Tự lộ lại TẤT CẢ ô "Lý do" của
+      // dòng này (không chỉ ô backend vừa từ chối — có thể là 1 trong nhiều lô tách) để thủ kho
+      // nhập lý do rồi bấm lại được ngay, không cần tải lại trang.
+      if (/bắt buộc nhập lý do/i.test(e.message || "")) {
+        for (const sel of sels) {
+          const ri = document.getElementById(`reqreason-${lineId}-${sel.dataset.pi}`);
+          if (ri) ri.style.display = "";
+        }
+        const firstReason = document.getElementById(`reqreason-${lineId}-${sels[0].dataset.pi}`);
+        firstReason && firstReason.focus();
+        toast(e.message + " Đã hiện ô \"Lý do\" — nhập lý do rồi bấm \"Xuất dòng này\" lại.", "err");
+        return;
+      }
+      throw e;
+    }
     toast("Đã xuất dòng theo (các) lô đã chọn"); renderCurrentWarehouseView();
   }));
   document.querySelectorAll("[data-reqreject]").forEach(b => b.onclick = () => guard(async () => {
