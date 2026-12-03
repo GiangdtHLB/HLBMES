@@ -109,3 +109,38 @@ def test_work_order_id_filters_to_only_its_own_dispatched_batches(client, admin_
     filtered = client.get(f"/api/batches?work_order_id={wo_id}", headers=admin_h).json()
     assert {b["batch_id"] for b in filtered} == batch_ids
     assert all(b["work_order_id"] == wo_id for b in filtered)
+
+
+def test_search_finds_a_batch_outside_a_narrow_limit_window(client, admin_h):
+    """Bug 2026-12-03 ("Cấp liệu" không tìm thấy mẻ cũ): FE chỉ tải N mẻ gần nhất (limit) để
+    hiển thị nhanh, nên lọc PHÍA CLIENT không bao giờ thấy mẻ nằm ngoài cửa sổ đó. `search` phải
+    hỏi thẳng DB, không phụ thuộc `limit`."""
+    older_id = _make_batch(client, admin_h)
+    for _ in range(3):
+        _make_batch(client, admin_h)   # vài mẻ mới hơn, đẩy older_id ra ngoài cửa sổ hẹp
+    older_code = client.get(f"/api/batches/{older_id}", headers=admin_h).json()["batch_code"]
+
+    narrow = client.get("/api/batches?limit=2", headers=admin_h).json()
+    assert older_id not in {b["batch_id"] for b in narrow}
+
+    found = client.get(f"/api/batches?search={older_code}", headers=admin_h).json()
+    assert older_id in {b["batch_id"] for b in found}
+
+
+def test_search_matches_substring_not_only_exact_code(client, admin_h):
+    bid = _make_batch(client, admin_h)
+    code = client.get(f"/api/batches/{bid}", headers=admin_h).json()["batch_code"]
+    found = client.get(f"/api/batches?search={code[:-1]}", headers=admin_h).json()
+    assert bid in {b["batch_id"] for b in found}
+
+
+def test_search_with_no_match_returns_empty_not_full_list(client, admin_h):
+    found = client.get("/api/batches?search=NOSUCHBATCHCODE-XYZ", headers=admin_h).json()
+    assert found == []
+
+
+def test_search_ignored_when_blank_keeps_normal_limit_behavior(client, admin_h):
+    full = client.get("/api/batches", headers=admin_h).json()
+    blank_search = client.get("/api/batches?search=&limit=2", headers=admin_h).json()
+    assert len(blank_search) == 2
+    assert [b["batch_id"] for b in blank_search] == [b["batch_id"] for b in full[:2]]

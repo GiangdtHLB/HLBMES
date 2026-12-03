@@ -593,3 +593,48 @@ def test_finish_pack_lot_requires_ended_at_and_sets_status_hoan_thanh(client, ad
 
     fetched = client.get(f"/api/batch-pack-lots/{pack_lot_id}", headers=admin_h).json()
     assert fetched["status"] == "hoan_thanh"
+
+
+def test_list_filter_lots_chiet_status_bulk_does_not_cross_contaminate_between_lots(client, admin_h):
+    """Audit hiệu năng 2026-12-02: _filter_lot_chiet_status tự truy vấn BatchPackLot riêng cho
+    TỪNG lô lọc (N+1, bên trong list_filter_lots) — fix 2026-10-08 (_refilter_targets) chỉ gộp
+    được 1 trong 2 N+1 của _stamp_filter_lot_label, bỏ sót chỗ này. Sau khi gộp thành tra theo
+    dict nhóm sẵn (pack_lots_bulk), dựng 2 LÔ LỌC ĐỘC LẬP ở 2 trạng thái chiết KHÁC NHAU
+    ("dang_chiet" vs "chiet_het") rồi đọc qua list — phải KHÔNG bị lẫn/map sai giữa 2 lô."""
+    _batch_a, _tank_a, filter_lot_a, to_bbt_a = _build_approved_filter_lot(client, admin_h, "BULKCHIET-A", v_drawn=900)
+    _batch_b, _tank_b, filter_lot_b, to_bbt_b = _build_approved_filter_lot(client, admin_h, "BULKCHIET-B", v_drawn=900)
+    fp_a = _make_finished_product(client, admin_h, "BULKCHIET-A")
+    fp_b = _make_finished_product(client, admin_h, "BULKCHIET-B")
+
+    # Lô A: tách Lô TP CHƯA ghi ca nào -> vẫn "dang_chiet".
+    pack_a = client.post("/api/batch-pack-lots", headers=admin_h, json={
+        "from_bbt": to_bbt_a, "qty": 20000, "pack_lot_code": "PKG-BULKCHIET-A",
+        "lot_no": "LOTBIA-BULKCHIET-A", "finished_product_id": fp_a, "line": "CL01",
+    })
+    assert pack_a.status_code == 201, pack_a.text
+
+    # Lô B: tách Lô TP rút HẾT (900hl) -> tồn về 0, CÓ ghi ca (ca_total > 0, _pack_lot_status mới
+    # xét tới fl.on_hand) -> "chiet_het".
+    pack_b = client.post("/api/batch-pack-lots", headers=admin_h, json={
+        "from_bbt": to_bbt_b, "qty": 90000, "pack_lot_code": "PKG-BULKCHIET-B",
+        "lot_no": "LOTBIA-BULKCHIET-B", "finished_product_id": fp_b, "line": "CL01",
+    })
+    assert pack_b.status_code == 201, pack_b.text
+    shift_b = client.put(f"/api/batch-pack-lots/{pack_b.json()['pack_lot_id']}/shifts", headers=admin_h,
+                         json={"ca1_qty": 5000, "ca1_end_at": "2026-09-25T08:00:00"})
+    assert shift_b.status_code == 200, shift_b.text
+
+    listed = client.get("/api/batch-filter-lots", headers=admin_h).json()
+    row_a = next(l for l in listed if l["filter_lot_id"] == filter_lot_a)
+    row_b = next(l for l in listed if l["filter_lot_id"] == filter_lot_b)
+    assert row_a["chiet_status"] == "dang_chiet"
+    assert row_b["chiet_status"] == "chiet_het"
+
+    # Mirror cho list_pack_lots (GET /batch-pack-lots): "Lô TP" của filter_lot A còn tồn xa 0 ->
+    # "dang_chiet" (chưa ghi ca nào); của filter_lot B tồn đã về 0 -> "chiet_het" — 2 filter_lot_bulk
+    # entry khác nhau không được lẫn giữa 2 dòng.
+    pack_listed = client.get("/api/batch-pack-lots", headers=admin_h).json()
+    pack_row_a = next(p for p in pack_listed if p["pack_lot_code"] == "PKG-BULKCHIET-A")
+    pack_row_b = next(p for p in pack_listed if p["pack_lot_code"] == "PKG-BULKCHIET-B")
+    assert pack_row_a["status"] == "dang_chiet"
+    assert pack_row_b["status"] == "chiet_het"

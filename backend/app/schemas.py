@@ -2129,6 +2129,7 @@ class BatchTankOut(ORMModel):
     qc_fail_count: int = 0
     has_len_men_chinh_result: bool = False
     has_len_men_phu_result: bool = False
+    batch_ids: list[str] = []
 
 
 class BatchFilterLotSourceIn(BaseModel):

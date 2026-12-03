@@ -136,6 +136,41 @@ def test_spc_without_beer_type_filter_sees_all_including_nvl(client, admin_h, tw
     assert r.json()["n"] == 3  # 2 mẻ + 1 NVL — không lọc Loại bia thì thấy hết
 
 
+def test_spc_merges_and_sorts_across_multiple_scope_types_for_same_beer_type(client, admin_h):
+    """Bug thực tế 2026-12-02: "Tất cả công đoạn" + Loại bia trước đây gộp CHUNG 1 câu SELECT
+    (OR nhiều mệnh đề IN cho mọi scope_type) -> vỡ trần tham số SQL Server khi Loại bia phổ biến
+    cộng dồn đủ 5 loại scope_id (không nổ trên SQLite dev, chỉ "Internal Server Error" trên
+    production). Sửa thành chạy RIÊNG 1 câu SELECT mỗi scope_type rồi gộp+sắp lại ở Python — test
+    này xác nhận việc gộp từ NHIỀU scope_type khác nhau (batch + batch_filter_lot) của CÙNG 1 Loại
+    bia vẫn ra đủ điểm, ĐÚNG THỨ TỰ theo recorded_at (không phải thứ tự chèn/scope_type). Dùng
+    riêng 1 Loại bia MỚI (không đụng beer_type_a/b của fixture khác) để không ảnh hưởng số đếm
+    chính xác của test_scope_ids_by_beer_type_chunks_in_clause_past_in_chunk_lots bên dưới."""
+    batch_id, beer_type_id = _make_beer_type_product_batch(client, admin_h, "MERGE")
+    fl_id = new_id()
+    db = SessionLocal()
+    try:
+        db.add(QualityResult(result_id=new_id(), sample_id=new_id(), scope_type="batch",
+                             scope_id=batch_id, parameter=PARAM, value=5.0, unit="%", status="pass",
+                             recorded_at=datetime(2031, 6, 1, tzinfo=timezone.utc)))
+        db.add(BatchFilterLot(filter_lot_id=fl_id, filter_lot_code="BTMERGE-01",
+                              filter_lot_year=2031, beer_type_id=beer_type_id))
+        db.commit()
+        # Cố tình ghi SAU với recorded_at SỚM HƠN để kiểm tra sắp lại đúng, không phải thứ tự scope.
+        db.add(QualityResult(result_id=new_id(), sample_id=new_id(), scope_type="batch_filter_lot",
+                             scope_id=fl_id, parameter=PARAM, value=5.5, unit="%", status="pass",
+                             recorded_at=datetime(2031, 5, 1, tzinfo=timezone.utc)))
+        db.commit()
+    finally:
+        db.close()
+
+    r = client.get("/api/qc/spc", headers=admin_h, params={"parameter": PARAM, "beer_type_id": beer_type_id})
+    assert r.status_code == 200, r.text
+    spc = r.json()
+    assert spc["n"] == 2   # 1 diem "batch" (5.0, ngay 1/6) + 1 diem "batch_filter_lot" (5.5, ngay 1/5)
+    values_in_order = [p["value"] for p in spc["points"]]
+    assert values_in_order == [5.5, 5.0]   # dung thu tu theo recorded_at (1/5 truoc 1/6), khong phai thu tu scope_type
+
+
 def test_scope_ids_by_beer_type_chunks_in_clause_past_in_chunk_lots(client, admin_h, two_beer_type_batches):
     """Audit prod 2026-11 phát hiện qc_catalog.scope_ids_by_beer_type() đưa TOÀN BỘ filter_lot_ids
     của 1 Loại bia (không giới hạn, không lọc ngày) thẳng vào .in_() khi tra batch_pack_lot — Loại

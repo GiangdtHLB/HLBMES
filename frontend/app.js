@@ -419,30 +419,47 @@ function bomMemberRowsHtml(l, colspanLeft, colspanRight, showQtyCells) {
 // Ô nhập gõ-để-tìm thay cho <select> khi danh sách dài (VD nguyên liệu trong Nhập kho) —
 // txtId: input text hiển thị nhãn đã chọn; hiddenId: input hidden giữ giá trị thật (id) để
 // code đọc giá trị ở nơi khác ($(hiddenId).value) không phải đổi gì. items: [{value, label}].
-function wireSearchableSelect(txtId, hiddenId, items, onSelect) {
+// `remoteSearch` (tuỳ chọn, async function(query) => items[]): khi `items` cục bộ đã bị giới
+// hạn (VD GET /batches?limit=200 ở "Cấp liệu") nên có thể KHÔNG chứa hết, gọi thêm server để
+// ghép các kết quả xa (ngoài cửa sổ cục bộ) vào — không thay thế danh sách cục bộ, chỉ bổ sung
+// (yêu cầu người dùng 2026-12-03: mẻ cũ "Không tìm thấy" dù có thật). Bỏ qua tham số này (mọi
+// chỗ gọi khác) thì giữ nguyên hành vi lọc cục bộ như cũ.
+function wireSearchableSelect(txtId, hiddenId, items, onSelect, remoteSearch) {
   const txt = $(txtId), hidden = $(hiddenId);
   if (!txt || !hidden) return;
   let panel = null;
+  let reqSeq = 0;
   const closePanel = () => { if (panel) { panel.remove(); panel = null; } };
+  const renderMatches = (matches) => {
+    if (!panel) return;
+    panel.innerHTML = matches.map(i => `<div class="ss-item" data-v="${esc(i.value)}">${i.labelHtml || esc(i.label)}</div>`).join("") ||
+      '<div class="ss-empty">Không tìm thấy.</div>';
+    panel.querySelectorAll(".ss-item").forEach(row => {
+      row.onmousedown = (e) => {
+        e.preventDefault();
+        const item = matches.find(i => i.value === row.dataset.v);
+        if (item) { hidden.value = item.value; txt.value = item.label; if (onSelect) onSelect(item); }
+        closePanel();
+      };
+    });
+  };
   const openPanel = (query) => {
     closePanel();
     const q = (query || "").trim().toLowerCase();
     const matches = (q ? items.filter(i => i.label.toLowerCase().includes(q)) : items).slice(0, 50);
     const rect = txt.getBoundingClientRect();
-    panel = el(`<div class="ss-dd" style="top:${rect.bottom + window.scrollY + 2}px; left:${rect.left + window.scrollX}px; width:${rect.width}px">
-      ${matches.map(i => `<div class="ss-item" data-v="${esc(i.value)}">${i.labelHtml || esc(i.label)}</div>`).join("") ||
-        '<div class="ss-empty">Không tìm thấy.</div>'}</div>`);
+    panel = el(`<div class="ss-dd" style="top:${rect.bottom + window.scrollY + 2}px; left:${rect.left + window.scrollX}px; width:${rect.width}px"></div>`);
     document.body.appendChild(panel);
-    // mousedown (không phải click) để chạy trước sự kiện blur của ô nhập — input không kịp
-    // mất focus/đóng panel trước khi bấm chọn dòng ăn được.
-    panel.querySelectorAll(".ss-item").forEach(row => {
-      row.onmousedown = (e) => {
-        e.preventDefault();
-        const item = items.find(i => i.value === row.dataset.v);
-        if (item) { hidden.value = item.value; txt.value = item.label; if (onSelect) onSelect(item); }
-        closePanel();
-      };
-    });
+    renderMatches(matches);
+    if (remoteSearch && q.length >= 2) {
+      const mySeq = ++reqSeq;
+      remoteSearch(q).then(extra => {
+        if (mySeq !== reqSeq || !panel) return; // query đã đổi hoặc panel đã đóng trong lúc chờ
+        const known = new Set(matches.map(m => m.value));
+        const fresh = (extra || []).filter(i => !known.has(i.value));
+        if (fresh.length) renderMatches(matches.concat(fresh));
+      }).catch(() => {});
+    }
   };
   txt.addEventListener("focus", () => { txt.select(); openPanel(""); });
   txt.addEventListener("input", () => openPanel(txt.value));
@@ -1743,9 +1760,15 @@ VIEWS.recipes = async function () {
   // Gom phẳng TOÀN BỘ version của MỌI công thức (kèm mã công thức/loại bia) — dùng cho picker
   // "Gợi ý từ version khác" ở newVersionForm (chọn version bất kỳ, kể cả khác Loại bia, làm mẫu
   // BOM/tham số/chỉ tiêu/quy trình gốc, yêu cầu người dùng 2026-09-01).
+  // 1 lệnh gọi GỘP (/recipes/versions-all) thay vì tự lặp GET(`/recipes/${r.recipe_id}/versions`)
+  // TUẦN TỰ cho TỪNG công thức (N+1 — càng nhiều công thức tích luỹ theo năm càng chậm rõ rệt,
+  // audit hiệu năng 2026-12-02, cùng lớp lỗi đã sửa ở batch-tanks).
+  const allVersions = await GET("/recipes/versions-all");
+  const versionsByRecipe = {};
+  allVersions.forEach(v => (versionsByRecipe[v.recipe_id] = versionsByRecipe[v.recipe_id] || []).push(v));
   CACHE.recipeVersionsFlat = [];
   for (const r of recipes) {
-    const vs = await GET(`/recipes/${r.recipe_id}/versions`);
+    const vs = versionsByRecipe[r.recipe_id] || [];
     vs.forEach(v => CACHE.recipeVersionsFlat.push({ ...v, recipe_code: r.code, beer_type_id: r.beer_type_id }));
     versionsHtml += `<div class="panel"><h2>${esc(r.code)} — ${esc(r.name)} ${badge(beerTypeName(r.beer_type_id))}</h2>
       <button class="btn sm" data-newver="${r.recipe_id}">+ Tạo version (BOM)</button>
@@ -2358,15 +2381,17 @@ VIEWS.batches = async function () {
   const [batches, orders, workOrdersB, allLinesB, tanksB] = await Promise.all([
     GET("/batches"), GET("/brewing/orders"), GET("/workorders").catch(() => []), GET("/lines").catch(() => []),
     GET("/batch-tanks").catch(() => [])]);
-  // Mẻ nấu -> Tank lên men đã gộp (nếu có) — BatchExecution không tự lưu tank_id, phải tra
-  // ngược qua BatchTankLink của từng tank (mirror VIEWS.batchtanks's usedBatchIds), yêu cầu
-  // người dùng 2026-09-03: "thêm cột tank lên men nào".
+  // Mẻ nấu -> Tank lên men đã gộp (nếu có) — GET /batch-tanks đã trả kèm batch_ids ngay trong mỗi
+  // tank (xem services/batch_pipeline.py::_tank_out) nên đọc thẳng từ `tanksB`, KHÔNG tự gọi
+  // riêng GET /batch-tanks/{id}/batches cho TỪNG tank nữa (N+1 — audit hiệu năng 2026-12-02:
+  // trước đây mỗi lần mở tab "Nấu" tốn thêm 1 lượt round-trip/tank, càng nhiều tank càng chậm rõ
+  // rệt — mirror VIEWS.batchtanks's usedBatchIds, yêu cầu người dùng 2026-09-03: "thêm cột tank
+  // lên men nào").
   const batchTankLabelById = {};
-  await Promise.all(tanksB.map(async (t) => {
+  tanksB.forEach(t => {
     const label = t.tank_lm ? `${t.tank_lm} (Lô ${t.tank_code})` : `Lô ${t.tank_code}`;
-    const linked = await GET(`/batch-tanks/${t.tank_id}/batches`).catch(() => ({ batch_ids: [] }));
-    (linked.batch_ids || []).forEach(bid => { batchTankLabelById[bid] = label; });
-  }));
+    (t.batch_ids || []).forEach(bid => { batchTankLabelById[bid] = label; });
+  });
   // "Lệnh nấu" (b_order) ẩn bớt lệnh đã "hoàn thành" (is_complete) cho gọn — NHƯNG nếu 1 Lệnh SX
   // (điều độ, b_wo) còn chọn được lại trỏ tới đúng lệnh đó (VD lệnh đã đạt sản lượng kế hoạch
   // nhưng Lệnh SX của nó chưa đóng, vẫn tạo thêm mẻ được — backend create_batch không chặn theo
@@ -2429,12 +2454,18 @@ VIEWS.batches = async function () {
   const loadVers = () => guard(async () => {
     const order = orders.find(o => o.brew_order_id === $("b_order").value);
     if (!order || !order.beer_type_id) { $("b_ver").innerHTML = "<option>(chưa xác định Loại bia)</option>"; return; }
-    const [recs, beerTypes] = await Promise.all([GET("/recipes"), GET("/beer-types").catch(() => [])]);
+    // 1 lệnh gọi GỘP (/recipes/versions-all) thay vì tự lặp GET(`/recipes/${r.recipe_id}/versions`)
+    // cho từng công thức khớp Loại bia (N nhỏ do mỗi Loại bia chỉ 1 công thức, nhưng gộp luôn cho
+    // nhất quán với VIEWS.recipes — audit hiệu năng 2026-12-02).
+    const [recs, beerTypes, allVers] = await Promise.all([
+      GET("/recipes"), GET("/beer-types").catch(() => []), GET("/recipes/versions-all")]);
     const btById = Object.fromEntries(beerTypes.map(bt => [bt.beer_type_id, bt]));
+    const versByRecipe = {};
+    allVers.forEach(v => (versByRecipe[v.recipe_id] = versByRecipe[v.recipe_id] || []).push(v));
     let opts = "";
     for (const r of recs) {
       if (r.beer_type_id !== order.beer_type_id) continue;
-      const vs = await GET(`/recipes/${r.recipe_id}/versions`);
+      const vs = versByRecipe[r.recipe_id] || [];
       const bt = btById[r.beer_type_id];
       vs.filter(v => v.state === "effective").forEach(v =>
         opts += `<option value="${v.version_id}">${esc(bt ? bt.code : r.code)} · v${v.version_no}</option>`);
@@ -3064,11 +3095,12 @@ VIEWS.batchtanks = async function () {
     GET("/batch-tanks"), GET("/batches"), GET("/batch-tanks/available-lines").catch(() => []),
     GET("/products").catch(() => [])]);
   const productByIdBT = Object.fromEntries(productsBT.map(p => [p.product_id, p]));
+  // GET /batch-tanks đã trả kèm batch_ids ngay trong mỗi tank (xem services/batch_pipeline.py::
+  // _tank_out) — đọc thẳng từ `tanks`, KHÔNG tự gọi riêng GET /batch-tanks/{id}/batches cho TỪNG
+  // tank nữa (N+1 — trước đây dù đã chạy song song (Promise.all) vẫn tốn thêm đúng N lượt
+  // round-trip, càng nhiều lô lên men càng chậm rõ rệt; audit hiệu năng 2026-12-02).
   const usedBatchIds = new Set();
-  // Gọi song song (Promise.all) thay vì tuần tự từng tank — càng nhiều lô lên men càng chậm
-  // rõ rệt nếu chờ lần lượt (mỗi request 1 vòng round-trip riêng).
-  const tankBatchLists = await Promise.all(tanks.map(t => GET(`/batch-tanks/${t.tank_id}/batches`)));
-  tankBatchLists.forEach(r => r.batch_ids.forEach(id => usedBatchIds.add(id)));
+  tanks.forEach(t => (t.batch_ids || []).forEach(id => usedBatchIds.add(id)));
   const freeBatches = batches.filter(b => !usedBatchIds.has(b.batch_id));
   const batchOpts = freeBatches.map(b =>
     `<label style="display:block"><input type="checkbox" class="bt-pick-batch" value="${b.batch_id}"/> ${esc(b.batch_code)} — ${badge(b.state)} ${b.actual_qty != null ? b.actual_qty : `(KH ${b.planned_qty}, chưa nấu xong)`} ${esc(b.uom || "")}</label>`).join("")
@@ -6528,7 +6560,11 @@ function openMaterialLotsModal(matLabel, lots) {
 // riêng theo nghiệp vụ (nhap/obal/xtdn/sng/tudo/dc/tra) cho gọn, nhưng tất cả vẫn cần chung 1
 // bộ dữ liệu (lots/materials/requests/...) nên giữ đúng nguyên logic fetch+tính toán cũ, chỉ
 // tách ra thành hàm dùng chung để mỗi tab tự gọi khi cần, tránh phải viết lại/duy trì 2 nơi.
-async function loadGiaoData() {
+// `needAsOf`: CHỈ tính true khi gọi từ tab "Xuất theo đề nghị" (sec==="xtdn") — đây là phần
+// NẶNG NHẤT của hàm (trước đây tính LUÔN, bất kể tab nào đang mở, dù chỉ "xtdn" thật sự dùng tới
+// asOfLotsByDate — audit hiệu năng 2026-12-02: các tab khác (Xuất sang ngang/Xuất tự do/Điều
+// chuyển/Hoàn trả NCC/Nhập kho/Nhập tồn đầu) bị trả giá oan cho việc tính toán chúng không cần).
+async function loadGiaoData(needAsOf = false) {
   const [lotsAvail, mats, allLots, allRequestsFull, freeIssues, pxRequests, factoryLocationsGiao, factoryTransfers, supplierReturns, suppliers, receiptsRaw, sangNgangRequests, qcReqIdsGiao, matLocsGiao, kcpxRequests] = await Promise.all([
     // "Xuất tự do"/"Hoàn trả NCC" (dùng lotsAvail) chỉ thao tác lô Kho công ty — lọc hẳn
     // location="Kho công ty" (xem comment module ở trên). "allLots" thì KHÔNG lọc theo kho vì
@@ -6652,12 +6688,23 @@ async function loadGiaoData() {
   // (/warehouse/stock/as-of/lots, đã có sẵn cho "Kho phân xưởng > Xem tồn kho > Chỉ 1 ngày")
   // cho TỪNG mốc "Ngày đề nghị nhận kho" khác nhau đang có dòng pending, CHỈ 1 LẦN mỗi mốc (nhiều
   // phiếu/dòng trùng ngày dùng chung) — asOfLotsByDate[date] = danh sách lô ĐÚNG TẠI NGÀY ĐÓ.
-  const pendingReceiptDates = [...new Set(allRequests
-    .filter(r => r.requested_receipt_date && r.lines.some(l => l.status === "pending"))
-    .map(r => r.requested_receipt_date))];
-  const asOfLotsEntries = await Promise.all(pendingReceiptDates.map(async (d) =>
-    [d, await GET(`/warehouse/stock/as-of/lots?as_of=${encodeURIComponent(d)}&location=${encodeURIComponent("Kho công ty")}`)]));
-  const asOfLotsByDate = Object.fromEntries(asOfLotsEntries);
+  // Dùng API GỘP (/stock/as-of/lots-bulk, CHỈ quét lịch sử của các vật tư đang pending, 1 LẦN
+  // DUY NHẤT cho cả trang) thay vì gọi /stock/as-of/lots riêng cho TỪNG mốc — trước đây mỗi mốc
+  // 1 request song song (Promise.all) nhưng backend tự quét lại TOÀN BỘ lịch sử CẢ NHÀ MÁY mỗi
+  // lần, 28 phiếu ≈ 28 mốc khác nhau (gần như không phiếu nào trùng "Ngày đề nghị nhận kho") ≈
+  // 28 lần quét full-company, mỗi lần ~10s (audit hiệu năng 2026-12-02).
+  let asOfLotsByDate = {};
+  if (needAsOf) {
+    const pendingLines = allRequests
+      .filter(r => r.requested_receipt_date)
+      .flatMap(r => r.lines.filter(l => l.status === "pending").map(l => ({ date: r.requested_receipt_date, materialId: l.material_id })));
+    const pendingReceiptDates = [...new Set(pendingLines.map(p => p.date))];
+    const pendingMaterialIds = [...new Set(pendingLines.map(p => p.materialId))];
+    if (pendingReceiptDates.length && pendingMaterialIds.length) {
+      asOfLotsByDate = await GET(`/warehouse/stock/as-of/lots-bulk?as_of_dates=${encodeURIComponent(pendingReceiptDates.join(","))}` +
+        `&material_ids=${encodeURIComponent(pendingMaterialIds.join(","))}&location=${encodeURIComponent("Kho công ty")}`);
+    }
+  }
   WH_CACHE.asOfLotsByDate = asOfLotsByDate;
   return { lotsAvail, mats, allLots, allRequestsFull, freeIssues, pxRequests, factoryLocationsGiao, factoryTransfers,
     asOfLotsByDate,
@@ -6901,7 +6948,7 @@ VIEWS.warehouse_kc = async function () {
         ${movementHistoryBlockHtml("obal")}
       </div>`;
   } else if (sec === "xtdn") {
-    const { allRequests, matByIdGiao, lotByIdGiao, canFulfillGiao, allLots, asOfLotsByDate } = await loadGiaoData();
+    const { allRequests, matByIdGiao, lotByIdGiao, canFulfillGiao, allLots, asOfLotsByDate } = await loadGiaoData(true);
     body = `<div class="panel"><h2>Xuất theo số phiếu đề nghị <span class="muted">(${allRequests.length} phiếu đang chờ)</span></h2>
         <div class="muted" style="margin-bottom:6px">Mỗi phiếu hiện đầy đủ danh mục vật tư đã đề nghị — bấm "Duyệt cả phiếu" để xuất
           toàn bộ 1 lần (SL đề nghị đã được chặn không vượt tồn kho công ty từ lúc tạo phiếu), hoặc xử lý riêng từng dòng.</div>
@@ -9123,8 +9170,30 @@ function wireRequestBlockActions() {
         : `Tổng số lượng đã nhập (${entered}) chưa đủ số lượng đề nghị (${target}) — nhập đủ hoặc dùng "+ Thêm lô khác".`, "err");
       return;
     }
-    await POST(`/warehouse/requests/${b.dataset.reqid}/lines/${lineId}/fulfill`,
-      { lots, location_to: "Kho phân xưởng" });
+    try {
+      await POST(`/warehouse/requests/${b.dataset.reqid}/lines/${lineId}/fulfill`,
+        { lots, location_to: "Kho phân xưởng" });
+    } catch (e) {
+      // Backend luôn là nguồn sự thật cuối cùng cho FIFO (xem comment updateReqSum ở trên) — tồn
+      // kho có thể đã đổi khác SAU lúc trang tải (phiếu khác vừa xuất cùng lô, hoặc "Ngày đề nghị
+      // nhận kho" lùi ngày khiến client/BE tính "lô cũ nhất" khác nhau) nên dù client thấy "✓ FIFO"
+      // (ô Lý do đang ẩn), backend vẫn có thể từ chối đúng lúc bấm — trước đây người dùng bị kẹt
+      // hẳn: không có cách nào nhập lý do vì ô bị ẩn, bấm lại vẫn y nguyên lỗi (yêu cầu người dùng
+      // 2026-12-02: "tôi xuất dòng này thủ công vẫn không được"). Tự lộ lại TẤT CẢ ô "Lý do" của
+      // dòng này (không chỉ ô backend vừa từ chối — có thể là 1 trong nhiều lô tách) để thủ kho
+      // nhập lý do rồi bấm lại được ngay, không cần tải lại trang.
+      if (/bắt buộc nhập lý do/i.test(e.message || "")) {
+        for (const sel of sels) {
+          const ri = document.getElementById(`reqreason-${lineId}-${sel.dataset.pi}`);
+          if (ri) ri.style.display = "";
+        }
+        const firstReason = document.getElementById(`reqreason-${lineId}-${sels[0].dataset.pi}`);
+        firstReason && firstReason.focus();
+        toast(e.message + " Đã hiện ô \"Lý do\" — nhập lý do rồi bấm \"Xuất dòng này\" lại.", "err");
+        return;
+      }
+      throw e;
+    }
     toast("Đã xuất dòng theo (các) lô đã chọn"); renderCurrentWarehouseView();
   }));
   document.querySelectorAll("[data-reqreject]").forEach(b => b.onclick = () => guard(async () => {
@@ -9160,8 +9229,13 @@ function wireRequestBlockActions() {
     // người dùng không có cách nào tự tra ra lý do (yêu cầu người dùng 2026-09-29). Xem thêm
     // cảnh báo THƯỜNG TRỰC ngay trong bảng (requestPendingLineRowsHtml's `shortfall`).
     const skipDetail = res.skipped.map(s => {
+      // Ưu tiên material_code/material_name backend trả thẳng theo từng dòng (services/warehouse.py::
+      // fulfill_all_lines) — REQ_CACHE.matById không luôn có sẵn mọi vật tư nên trước đây có lúc
+      // rơi về in thẳng line_id (UUID) khó hiểu (yêu cầu người dùng 2026-12-02).
       const mat = REQ_CACHE.matById[s.material_id];
-      return `${mat ? mat.code : s.material_id}: ${s.reason}`;
+      const label = s.material_code ? `${s.material_code}${s.material_name ? " — " + s.material_name : ""}`
+        : (mat ? mat.code : s.material_id);
+      return `${label}: ${s.reason}`;
     }).join(" | ");
     const msg = `Đã xuất ${res.fulfilled.length} dòng sang Kho phân xưởng` +
       (res.skipped.length ? `; ${res.skipped.length} dòng cần xử lý thủ công — ${skipDetail}` : "");

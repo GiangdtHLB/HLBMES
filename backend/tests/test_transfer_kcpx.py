@@ -541,3 +541,36 @@ def test_update_blocked_when_raising_qty_would_exceed_stock_with_other_pending(c
     ok = client.put(f"/api/warehouse/transfer-kcpx-requests/{request_id_2}", headers=thukho_h,
                     json={"quantity": 40})
     assert ok.status_code == 200, ok.text
+
+
+def test_list_can_edit_bulk_differs_correctly_per_request(client, admin_h, thukho_h, kcs_h):
+    """Audit hiệu năng 2026-12-02: _kcpx_can_edit tự db.get(MaterialLot, ...) riêng cho TỪNG phiếu
+    (N+1, cùng lớp lỗi đã sửa ở _sang_ngang_dict/list_sang_ngang_requests). Sau khi gộp thành tra
+    HÀNG LOẠT (lot_status_bulk), vẫn phải tính ĐÚNG RIÊNG cho từng phiếu — 2 phiếu cùng
+    require_kcs=True nhưng 1 lô ĐÃ được KCS duyệt lại (can_edit=False, hết "chờ KCS") còn 1 lô vẫn
+    đang chờ (can_edit=True) — không được lẫn/map sai lot_status giữa các dòng."""
+    mat_id = _create_material(client, admin_h, "KCPX-BULK-CE")
+    recv_a = _receive_lot(client, thukho_h, "KCPX-BULK-CE-A", mat_id, 50)
+    recv_b = _receive_lot(client, thukho_h, "KCPX-BULK-CE-B", mat_id, 50)
+    assert recv_a["status"] != "on_hold"   # không yêu cầu QC -> lô available ngay
+
+    req_a = client.post("/api/warehouse/transfer-kcpx-requests", headers=thukho_h,
+                        json={"lot_id": recv_a["lot_id"], "quantity": 10, "require_kcs": True})
+    assert req_a.status_code == 201, req_a.text
+    req_b = client.post("/api/warehouse/transfer-kcpx-requests", headers=thukho_h,
+                        json={"lot_id": recv_b["lot_id"], "quantity": 10, "require_kcs": True})
+    assert req_b.status_code == 201, req_b.text
+    lot_a = _get_lot(client, admin_h, recv_a["lot_id"])
+    lot_b = _get_lot(client, admin_h, recv_b["lot_id"])
+    assert lot_a["status"] == "on_hold" and lot_b["status"] == "on_hold"   # require_kcs=True -> ép hold ngay
+
+    # KCS duyệt lại (release) RIÊNG lô A — lô B vẫn còn chờ.
+    rel = client.post("/api/quality/hold", headers=kcs_h,
+                      json={"scope_type": "lot", "scope_id": lot_a["lot_id"], "on_hold": False})
+    assert rel.status_code == 200, rel.text
+
+    listed = client.get("/api/warehouse/transfer-kcpx-requests", headers=thukho_h).json()
+    row_a = next(x for x in listed if x["request_id"] == req_a.json()["request_id"])
+    row_b = next(x for x in listed if x["request_id"] == req_b.json()["request_id"])
+    assert row_a["can_edit"] is False   # lô A đã qua KCS -> hết "chờ KCS" -> không được sửa nữa
+    assert row_b["can_edit"] is True    # lô B vẫn đang chờ KCS -> còn sửa được

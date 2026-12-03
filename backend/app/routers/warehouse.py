@@ -147,6 +147,27 @@ def stock_as_of_lots(as_of: str, location: str = None, db: Session = Depends(get
     return svc.lot_on_hand_as_of(db, datetime.fromisoformat(as_of), location)
 
 
+# Bản "gộp" của /stock/as-of/lots — nhận NHIỀU mốc as_of + danh sách vật tư cần cùng lúc, tính
+# qua lot_on_hand_as_of_bulk (CHỈ quét lịch sử của material_ids, 1 LẦN DUY NHẤT thay vì gọi riêng
+# endpoint trên cho từng mốc) — dùng cho "Xuất theo đề nghị" (frontend trước đây tự gọi
+# /stock/as-of/lots tới 29 lần, mỗi lần ~10s, vì gần như không phiếu nào trùng "Ngày đề nghị nhận
+# kho" — audit hiệu năng 2026-12-02). `as_of_dates`/`material_ids`: CSV (mirror brewing.py's
+# qc-status-bulk) — GET để đơn giản, danh sách thực tế đủ nhỏ (vài chục mốc/vật tư mỗi trang) để
+# không chạm giới hạn độ dài URL thông thường.
+@router.get("/stock/as-of/lots-bulk")
+def stock_as_of_lots_bulk(as_of_dates: str, material_ids: str, location: str = None,
+                         db: Session = Depends(get_db)):
+    date_strs = [d for d in as_of_dates.split(",") if d]
+    mat_ids = [m for m in material_ids.split(",") if m]
+    parsed = [datetime.fromisoformat(d) for d in date_strs]
+    by_date = svc.lot_on_hand_as_of_bulk(db, mat_ids, parsed, location)
+    # Trả về theo ĐÚNG chuỗi gốc đã gửi lên (không re-serialize qua .isoformat()) — frontend tra
+    # lại kết quả bằng chính requested_receipt_date string nó đang có sẵn, re-serialize có thể
+    # lệch định dạng (VD mất/đổi phần offset +00:00) khiến tra cứu theo khoá bị trật (bug class đã
+    # gặp nhiều lần với so khớp as_of naive/aware, xem _nau_consume_as_of).
+    return {date_strs[i]: by_date[parsed[i]] for i in range(len(date_strs))}
+
+
 @router.get("/low-stock")
 def low_stock(db: Session = Depends(get_db)):
     return svc.low_stock_report(db)

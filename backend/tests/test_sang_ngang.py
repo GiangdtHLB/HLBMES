@@ -381,3 +381,28 @@ def test_approve_uses_declared_received_at_as_transfer_ts(client, admin_h, thukh
                             params={"as_of": at_declared, "location": "Kho phân xưởng"}, headers=admin_h).json()
     assert not any(l["lot_code"] == "SNG-LOT-10" for l in lots_before)
     assert any(l["lot_code"] == "SNG-LOT-10" and l["quantity"] == 70 for l in lots_after)
+
+
+def test_list_sang_ngang_received_at_bulk_matches_per_request_with_distinct_dates(
+        client, admin_h, thukho_h, vanhanh_h):
+    """Audit hiệu năng 2026-12-02: list_sang_ngang_requests tự tải HÀNG LOẠT received_at (ts của
+    StockMovement receipt gốc) cho cả trang thay vì mỗi phiếu 1 truy vấn riêng (N+1, đứng thứ 2
+    trong các API chậm nhất module "Kho NVL công ty", 1,4s cho ~500 phiếu). Dựng 2 phiếu với
+    received_at KHÁC NHAU, xác nhận list trả ĐÚNG RIÊNG cho từng phiếu (không lẫn/map sai)."""
+    mat_id = _create_material(client, admin_h, "SNG-BULK-RA")
+    declared_a = (datetime.now(timezone.utc) - timedelta(days=9)).replace(microsecond=0)
+    declared_b = (datetime.now(timezone.utc) - timedelta(days=4)).replace(microsecond=0)
+    ra = client.post("/api/warehouse/sang-ngang", headers=thukho_h,
+                     json={"lot_code": "SNG-BULK-RA-A", "material_id": mat_id, "quantity": 10, "uom": "kg",
+                          "received_at": declared_a.isoformat()})
+    assert ra.status_code == 201, ra.text
+    rb = client.post("/api/warehouse/sang-ngang", headers=thukho_h,
+                     json={"lot_code": "SNG-BULK-RA-B", "material_id": mat_id, "quantity": 20, "uom": "kg",
+                          "received_at": declared_b.isoformat()})
+    assert rb.status_code == 201, rb.text
+
+    listed = client.get("/api/warehouse/sang-ngang", headers=admin_h).json()
+    row_a = next(x for x in listed if x["request_id"] == ra.json()["request_id"])
+    row_b = next(x for x in listed if x["request_id"] == rb.json()["request_id"])
+    assert row_a["received_at"][:19] == declared_a.isoformat()[:19]
+    assert row_b["received_at"][:19] == declared_b.isoformat()[:19]

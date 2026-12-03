@@ -200,11 +200,13 @@
 
     // --- approve (e-sign) list of review versions ---
     (async () => {
-      let reviewVers = [];
-      for (const r of recipes) {
-        const vers = await GET(`/recipes/${r.recipe_id}/versions`).catch(() => []);
-        vers.filter(v => v.state === "review").forEach(v => reviewVers.push({ ...v, code: r.code }));
-      }
+      // 1 lệnh gọi GỘP (/recipes/versions-all) thay vì tự lặp GET(`/recipes/${r.recipe_id}/versions`)
+      // TUẦN TỰ cho TỪNG công thức (N+1 — audit hiệu năng 2026-12-02, cùng lớp lỗi đã sửa ở
+      // batch-tanks/app.js::VIEWS.recipes).
+      const codeByRecipeId = Object.fromEntries(recipes.map(r => [r.recipe_id, r.code]));
+      const allVers = await GET("/recipes/versions-all").catch(() => []);
+      const reviewVers = allVers.filter(v => v.state === "review")
+        .map(v => ({ ...v, code: codeByRecipeId[v.recipe_id] }));
       if (!reviewVers.length) { $("rc_approve").innerHTML = '<div class="muted">Không có version nào đang chờ duyệt (review).</div>'; return; }
       $("rc_approve").innerHTML = `
         <div class="row">
@@ -438,7 +440,13 @@
       $("sg_result").innerHTML = 'Bấm "Xem gợi ý" để xem vật tư còn thiếu và lô sẽ dùng.'; refresh();
     };
     $("dp_batch_txt").onclick = () => openSearchPickerModal("Chọn mẻ", batchItems, onBatchPicked);
-    wireSearchableSelect("dp_batch_search", "dp_batch", batchItems, onBatchPicked);
+    // remoteSearch: batchItems chỉ chứa 200 mẻ gần nhất (GET /batches?limit=200 ở trên) — gõ mã
+    // mẻ cũ hơn thì hỏi thêm server (GET /batches?search=...) để vẫn tìm ra (yêu cầu người dùng
+    // 2026-12-03: mẻ 3144 "Không tìm thấy" dù có thật, chỉ vì rơi ngoài 200 mẻ gần nhất).
+    wireSearchableSelect("dp_batch_search", "dp_batch", batchItems, onBatchPicked, async (q) => {
+      const found = await GET(`/batches?search=${encodeURIComponent(q)}`).catch(() => []);
+      return found.map(b => ({ value: b.batch_id, label: batchLabel(b), labelHtml: batchLabelHtml(b) }));
+    });
     $("dp_go").onclick = () => guard(async () => {
       const bid = $("dp_batch").value;
       const lotId = $("dp_lot").value || null;

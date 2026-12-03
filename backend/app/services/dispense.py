@@ -840,10 +840,19 @@ def list_dispenses(db: Session, batch_id: str = None) -> list:
     stmt = select(Dispense).order_by(Dispense.created_at.desc())
     if batch_id:
         stmt = stmt.where(Dispense.batch_id == batch_id)
+    rows = db.execute(stmt).scalars().all()
+    # Tải HÀNG LOẠT DispenseLine theo dispense_id (1 lần cho CẢ TRANG) thay vì mỗi phiếu cấp liệu
+    # tự truy vấn riêng — audit hiệu năng 2026-12-02, cùng lớp lỗi N+1 đã sửa ở warehouse.py/
+    # batch_pipeline.py (frontend hiện luôn gọi kèm batch_id nên N thực tế nhỏ, sửa cho triệt để).
+    dispense_ids = [d.dispense_id for d in rows]
+    lines_by_dispense: dict = {}
+    all_lines = execute_in_chunks(db, lambda chunk: select(DispenseLine).where(
+        DispenseLine.dispense_id.in_(chunk)), dispense_ids, scalars=True)
+    for l in sorted(all_lines, key=lambda l: l.created_at):
+        lines_by_dispense.setdefault(l.dispense_id, []).append(l)
     out = []
-    for d in db.execute(stmt).scalars().all():
-        lines = db.execute(select(DispenseLine).where(
-            DispenseLine.dispense_id == d.dispense_id)).scalars().all()
+    for d in rows:
+        lines = lines_by_dispense.get(d.dispense_id, [])
         out.append({"dispense_code": d.dispense_code, "batch_id": d.batch_id, "mode": d.mode,
                     "status": d.status, "note": d.note, "created_by": d.created_by,
                     "created_at": d.created_at,
