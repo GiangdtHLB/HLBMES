@@ -440,7 +440,13 @@
       $("sg_result").innerHTML = 'Bấm "Xem gợi ý" để xem vật tư còn thiếu và lô sẽ dùng.'; refresh();
     };
     $("dp_batch_txt").onclick = () => openSearchPickerModal("Chọn mẻ", batchItems, onBatchPicked);
-    wireSearchableSelect("dp_batch_search", "dp_batch", batchItems, onBatchPicked);
+    // remoteSearch: batchItems chỉ chứa 200 mẻ gần nhất (GET /batches?limit=200 ở trên) — gõ mã
+    // mẻ cũ hơn thì hỏi thêm server (GET /batches?search=...) để vẫn tìm ra (yêu cầu người dùng
+    // 2026-12-03: mẻ 3144 "Không tìm thấy" dù có thật, chỉ vì rơi ngoài 200 mẻ gần nhất).
+    wireSearchableSelect("dp_batch_search", "dp_batch", batchItems, onBatchPicked, async (q) => {
+      const found = await GET(`/batches?search=${encodeURIComponent(q)}`).catch(() => []);
+      return found.map(b => ({ value: b.batch_id, label: batchLabel(b), labelHtml: batchLabelHtml(b) }));
+    });
     $("dp_go").onclick = () => guard(async () => {
       const bid = $("dp_batch").value;
       const lotId = $("dp_lot").value || null;

@@ -419,30 +419,47 @@ function bomMemberRowsHtml(l, colspanLeft, colspanRight, showQtyCells) {
 // Ô nhập gõ-để-tìm thay cho <select> khi danh sách dài (VD nguyên liệu trong Nhập kho) —
 // txtId: input text hiển thị nhãn đã chọn; hiddenId: input hidden giữ giá trị thật (id) để
 // code đọc giá trị ở nơi khác ($(hiddenId).value) không phải đổi gì. items: [{value, label}].
-function wireSearchableSelect(txtId, hiddenId, items, onSelect) {
+// `remoteSearch` (tuỳ chọn, async function(query) => items[]): khi `items` cục bộ đã bị giới
+// hạn (VD GET /batches?limit=200 ở "Cấp liệu") nên có thể KHÔNG chứa hết, gọi thêm server để
+// ghép các kết quả xa (ngoài cửa sổ cục bộ) vào — không thay thế danh sách cục bộ, chỉ bổ sung
+// (yêu cầu người dùng 2026-12-03: mẻ cũ "Không tìm thấy" dù có thật). Bỏ qua tham số này (mọi
+// chỗ gọi khác) thì giữ nguyên hành vi lọc cục bộ như cũ.
+function wireSearchableSelect(txtId, hiddenId, items, onSelect, remoteSearch) {
   const txt = $(txtId), hidden = $(hiddenId);
   if (!txt || !hidden) return;
   let panel = null;
+  let reqSeq = 0;
   const closePanel = () => { if (panel) { panel.remove(); panel = null; } };
+  const renderMatches = (matches) => {
+    if (!panel) return;
+    panel.innerHTML = matches.map(i => `<div class="ss-item" data-v="${esc(i.value)}">${i.labelHtml || esc(i.label)}</div>`).join("") ||
+      '<div class="ss-empty">Không tìm thấy.</div>';
+    panel.querySelectorAll(".ss-item").forEach(row => {
+      row.onmousedown = (e) => {
+        e.preventDefault();
+        const item = matches.find(i => i.value === row.dataset.v);
+        if (item) { hidden.value = item.value; txt.value = item.label; if (onSelect) onSelect(item); }
+        closePanel();
+      };
+    });
+  };
   const openPanel = (query) => {
     closePanel();
     const q = (query || "").trim().toLowerCase();
     const matches = (q ? items.filter(i => i.label.toLowerCase().includes(q)) : items).slice(0, 50);
     const rect = txt.getBoundingClientRect();
-    panel = el(`<div class="ss-dd" style="top:${rect.bottom + window.scrollY + 2}px; left:${rect.left + window.scrollX}px; width:${rect.width}px">
-      ${matches.map(i => `<div class="ss-item" data-v="${esc(i.value)}">${i.labelHtml || esc(i.label)}</div>`).join("") ||
-        '<div class="ss-empty">Không tìm thấy.</div>'}</div>`);
+    panel = el(`<div class="ss-dd" style="top:${rect.bottom + window.scrollY + 2}px; left:${rect.left + window.scrollX}px; width:${rect.width}px"></div>`);
     document.body.appendChild(panel);
-    // mousedown (không phải click) để chạy trước sự kiện blur của ô nhập — input không kịp
-    // mất focus/đóng panel trước khi bấm chọn dòng ăn được.
-    panel.querySelectorAll(".ss-item").forEach(row => {
-      row.onmousedown = (e) => {
-        e.preventDefault();
-        const item = items.find(i => i.value === row.dataset.v);
-        if (item) { hidden.value = item.value; txt.value = item.label; if (onSelect) onSelect(item); }
-        closePanel();
-      };
-    });
+    renderMatches(matches);
+    if (remoteSearch && q.length >= 2) {
+      const mySeq = ++reqSeq;
+      remoteSearch(q).then(extra => {
+        if (mySeq !== reqSeq || !panel) return; // query đã đổi hoặc panel đã đóng trong lúc chờ
+        const known = new Set(matches.map(m => m.value));
+        const fresh = (extra || []).filter(i => !known.has(i.value));
+        if (fresh.length) renderMatches(matches.concat(fresh));
+      }).catch(() => {});
+    }
   };
   txt.addEventListener("focus", () => { txt.select(); openPanel(""); });
   txt.addEventListener("input", () => openPanel(txt.value));

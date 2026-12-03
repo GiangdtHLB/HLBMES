@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/batches", tags=["batches"])
 
 
 @router.get("", response_model=list[BatchOut])
-def list_batches(limit: int = None, work_order_id: str = None,
+def list_batches(limit: int = None, work_order_id: str = None, search: str = None,
                  db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     from ..models.workorder import WorkOrder
     from ..security import filter_by_scope
@@ -48,10 +48,18 @@ def list_batches(limit: int = None, work_order_id: str = None,
     # `work_order_id` (tuỳ chọn): lọc đúng mẻ thuộc 1 Lệnh sản xuất — modal "Mẻ sản xuất — Lệnh
     # ..." ở "Điều độ" trước đây tải NGUYÊN toàn bộ mẻ rồi mới lọc ở client (cùng đợt khảo sát
     # hiệu năng 2026-11-28).
+    # `search` (tuỳ chọn): tìm theo mã mẻ (batch_code) KHÔNG bị giới hạn bởi cửa sổ `limit` — ô
+    # "Cấp liệu" chỉ tải 200 mẻ gần nhất để hiển thị nhanh (fix 2026-11-28 ở trên), nên mẻ cũ hơn
+    # không nằm trong 200 dòng đó sẽ không bao giờ tìm thấy qua lọc phía client (yêu cầu người
+    # dùng 2026-12-03: mẻ cũ "Không tìm thấy" dù có thật). Có `search` thì hỏi thẳng DB, không
+    # phụ thuộc cửa sổ `limit` — mặc định giới hạn 50 kết quả nếu không tự truyền `limit` riêng.
     stmt = select(BatchExecution).order_by(BatchExecution.created_at.desc())
     if work_order_id:
         stmt = stmt.where(BatchExecution.work_order_id == work_order_id)
-    if limit:
+    if search:
+        stmt = stmt.where(BatchExecution.batch_code.ilike(f"%{search}%"))
+        stmt = stmt.limit(limit or 50)
+    elif limit:
         stmt = stmt.limit(limit)
     rows = db.execute(stmt).scalars().all()
     # Lọc theo phạm vi line (§10.2): line suy ra từ work order của mẻ.
