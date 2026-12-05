@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import APP_NAME, CORS_ORIGINS, FRONTEND_DIR, HSTS
 from .database import init_db
-from .errors import DomainError, NotFoundError, PermissionError_
+from .errors import AmbiguousNodeError, DomainError, NotFoundError, PermissionError_
 from . import metrics_prom
 from .logging_config import configure_logging, get_logger, request_id_var
 from .ratelimit import check_rate_limit
@@ -177,6 +177,12 @@ async def _domain(_: Request, exc: DomainError):
 @app.exception_handler(PermissionError_)
 async def _perm(_: Request, exc: PermissionError_):
     return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+
+@app.exception_handler(AmbiguousNodeError)
+async def _ambiguous_node(_: Request, exc: AmbiguousNodeError):
+    return JSONResponse(status_code=409,
+                        content={"detail": str(exc), "ambiguous": True, "candidates": exc.candidates})
 
 
 # ---- Routers ----

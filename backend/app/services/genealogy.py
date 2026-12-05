@@ -16,6 +16,7 @@ from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 from ..common import GenealogyRelation, new_id, utcnow
+from ..errors import AmbiguousNodeError
 from ..models.batches import BatchExecution
 from ..models.batch_pipeline import BatchFilterLot, BatchPackLot, BatchTank
 from ..models.master import Material
@@ -101,7 +102,8 @@ def _qc_summary(db: Session, node_type: str, node_id: str) -> list:
         if not fl:
             return []
         st = qc_catalog.stage_qc_status(db, "loc", "batch_filter_lot", node_id, fl.product_id,
-                                        finished_product_id=fl.finished_product_id, beer_type_id=fl.beer_type_id)
+                                        finished_product_id=fl.finished_product_id, beer_type_id=fl.beer_type_id,
+                                        category=fl.category)
         return [_trim_qc("loc", "Lọc (Mẻ SX)", st)]
     if node_type == "batch_pack_lot":
         p = db.get(BatchPackLot, node_id)
@@ -110,7 +112,8 @@ def _qc_summary(db: Session, node_type: str, node_id: str) -> list:
         fl = db.get(BatchFilterLot, p.filter_lot_id)
         st = qc_catalog.stage_qc_status(db, "thanh_pham", "batch_pack_lot", node_id,
                                         fl.product_id if fl else None, finished_product_id=p.finished_product_id,
-                                        beer_type_id=fl.beer_type_id if fl else None)
+                                        beer_type_id=fl.beer_type_id if fl else None,
+                                        category=fl.category if fl else None)
         return [_trim_qc("thanh_pham", "Thành phẩm (Mẻ SX)", st)]
     return []
 
@@ -319,7 +322,15 @@ def find_node(db: Session, code: str) -> Optional[tuple]:
     khớp nhiều dòng, ưu tiên dòng GỐC (chưa từng là đích của 1 cạnh split/transfer nào — nơi lô
     THẬT SỰ sinh ra, qua receive()/nhập tồn đầu) thay vì 1 dòng ngẫu nhiên: Truy ngược từ dòng
     gốc luôn đầy đủ (đúng nguồn nhập), Truy xuôi từ dòng gốc cũng đầy đủ (đi qua đúng cạnh split
-    để tiếp tục vào mọi dòng con ở kho khác) — không dòng nào khác cho kết quả đầy đủ hơn."""
+    để tiếp tục vào mọi dòng con ở kho khác) — không dòng nào khác cho kết quả đầy đủ hơn.
+
+    Lọc split/transfer ở trên CHỈ giải quyết trùng mã GIỮA các dòng CÙNG 1 lần tách kho (cùng lô
+    gốc). Nếu sau khi lọc vẫn còn >1 dòng — tức 2+ lô THẬT SỰ KHÔNG LIÊN QUAN tình cờ trùng mã
+    (VD trùng giữa các năm khác nhau, lot_code chỉ unique theo lot_year+location, xem
+    models/materials.py::uq_material_lot_year_code_location) — KHÔNG được đoán đại 1 dòng: raise
+    AmbiguousNodeError kèm đủ ứng viên để người gọi (router/UI, hoặc Trợ lý AI) tự chọn đúng, vì
+    đây chính xác là tình huống rủi ro nhất (thu hồi/truy xuất nhầm lô khác năm, audit 2026-12,
+    lỗi #4 "ultrareview": "matches[0] không có ORDER BY, dừng ở loại node đầu tiên khớp")."""
     for node_type in FIND_NODE_ORDER:
         model, pk_attr, code_attr = NODE_REGISTRY[node_type]
         matches = db.execute(select(model).where(getattr(model, code_attr) == code)).scalars().all()
@@ -330,6 +341,13 @@ def find_node(db: Session, code: str) -> Optional[tuple]:
                 GenealogyEdge.source_event == "transfer",
                 GenealogyEdge.to_id.in_([getattr(m, pk_attr) for m in matches]))).scalars().all())
             matches = [m for m in matches if getattr(m, pk_attr) not in split_targets] or matches
+        if len(matches) > 1:
+            raise AmbiguousNodeError(
+                f"Mã '{code}' khớp {len(matches)} lô khác nhau (không cùng 1 lần tách kho, thường "
+                "do trùng mã giữa các năm) — cần chọn đúng lô trước khi truy xuất/thu hồi.",
+                candidates=[{"type": node_type, "id": getattr(m, pk_attr), "code": getattr(m, code_attr),
+                            "year": getattr(m, "lot_year", None), "location": getattr(m, "location", None)}
+                           for m in matches])
         obj = matches[0] if matches else None
         if obj:
             return (node_type, getattr(obj, pk_attr))

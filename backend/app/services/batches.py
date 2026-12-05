@@ -507,7 +507,7 @@ def consume_lot(db: Session, batch_id: str, lot_id: str, quantity: float, user: 
                 f"> ngưỡng {ceiling} (định mức {planned} + dung sai). "
                 f"Bỏ qua bằng allow_over nếu có phê duyệt.")
 
-    lot.quantity = round(lot.quantity - quantity, 4)
+    lot = warehouse_svc._adjust_lot_quantity_atomic(db, lot.lot_id, -quantity)
     if lot.quantity <= 1e-9:
         lot.quantity = 0.0
         lot.status = LotStatus.CONSUMED.value
@@ -575,12 +575,11 @@ def _refund_consumed_materials(db: Session, batch: BatchExecution, user: User, r
     db.flush()
     lines = []
     for edge in edges:
-        lot = db.execute(select(MaterialLot).where(
-            MaterialLot.lot_id == edge.from_id).with_for_update()).scalar_one_or_none()
+        lot = db.get(MaterialLot, edge.from_id)
         if not lot:
             continue
         take = edge.quantity
-        lot.quantity = round(lot.quantity + take, 4)
+        lot = warehouse_svc._adjust_lot_quantity_atomic(db, lot.lot_id, take)
         if lot.status == LotStatus.CONSUMED.value:
             lot.status = LotStatus.AVAILABLE.value
         row = {"material_code": bom.material_code_for_lot(db, lot), "lot_id": lot.lot_id,

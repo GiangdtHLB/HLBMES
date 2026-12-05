@@ -23,6 +23,7 @@ from ..models.warehouse import StockMovement
 from ..security import User, require_role
 from . import batches as batch_svc
 from . import bom
+from . import brew_order as brew_order_svc
 from . import warehouse as warehouse_svc
 
 
@@ -342,11 +343,38 @@ def _plan_consume(db: Session, material_code: str, qty: float, picked_lot_id: st
     CẢ cho lô chỉ định tay (picked_lot_id), không chỉ nhánh tự động FEFO. `group_code` — xem
     _resolve_fifo_queue_code, chỉ ảnh hưởng nhánh `picked_lot_id` (xét FIFO theo cả Nhóm vật tư
     thay thế thay vì riêng `material_code`). Trả về (plan, fifo_ok) — plan: list[(lot, take)] để
-    _execute_plan thực thi thật khi đã chắc chắn đủ."""
+    _execute_plan thực thi thật khi đã chắc chắn đủ.
+
+    Rà soát 2026-12, lỗi #12 "ultrareview": `material_code` có thể là mã 1 Nhóm vật tư thay thế
+    gồm NHIỀU material khác `uom` nhau (VD "Malt Úc rời" kg + "Malt Úc bao" bao — xem
+    models/master.py::MaterialAltGroup) — _workshop_fefo_lots/_fefo_lots (bom.codes_for_dispense)
+    gộp lô của MỌI thành viên vào CHUNG 1 hàng đợi, nhưng `remaining`/`qty` truyền vào luôn tính
+    theo ĐƠN VỊ CỦA NHÓM (MaterialAltGroup.unit, khớp Định mức BOM). Trước đây so/trừ THẲNG
+    `lot.quantity` (theo uom RIÊNG của material đó) vào `remaining` mà KHÔNG quy đổi — sai lệch
+    đúng bằng alt_uom_ratio lần nếu FEFO/lựa chọn tay trúng lô 1 thành viên khác uom với nhóm.
+    Vá bằng `_take()` dưới: quy đổi 2 CHIỀU qua brew_order_svc._convert_member_qty (mirror
+    brew_order.py::_line_stock — tầng hiển thị/validate đã làm đúng từ trước) — xuôi (uom riêng
+    -> uom nhóm) để so với `remaining`, ngược (uom nhóm -> uom riêng) để biết đúng số THẬT cần
+    trừ/giữ chỗ trên CHÍNH lô đó (`reserved`/consume_lot luôn làm việc theo uom riêng của từng
+    lô — đó mới là đơn vị thật lưu trong MaterialLot.quantity). Vật tư đơn lẻ (không qua nhóm)
+    hoặc nhóm chỉ 1 loại uom: `target_unit == mat.uom` -> factor=1.0 -> không đổi hành vi cũ."""
     reserved = reserved if reserved is not None else {}
     remaining = round(qty, 4)
     plan = []
     fifo_ok = True
+    target_unit = bom.group_unit_for_dispense(db, material_code)
+
+    def _take(lot: MaterialLot, mat) -> tuple[float, float]:
+        """(take theo uom RIÊNG của lô — để trừ/giữ chỗ thật, take theo uom NHÓM — để trừ
+        `remaining`)."""
+        avail_native = max(_effective_qty(lot, reserved), 0.0)
+        factor = brew_order_svc._convert_member_qty(mat, target_unit, 1.0)
+        take_target = min(remaining, round(avail_native * factor, 4))
+        if take_target <= 0:
+            return 0.0, 0.0
+        take_native = round(take_target / factor, 4) if factor else 0.0
+        return take_native, round(take_target, 4)
+
     if picked_lot_id:
         lot = db.get(MaterialLot, picked_lot_id)
         if not lot:
@@ -369,21 +397,26 @@ def _plan_consume(db: Session, material_code: str, qty: float, picked_lot_id: st
             raise DomainError(
                 f"Lô {lot.lot_code} không phải lô FIFO/FEFO gợi ý cho {material_code} — "
                 "bắt buộc nhập lý do chọn lô khác.")
-        take = min(remaining, max(_effective_qty(lot, reserved), 0.0))
+        mat = db.get(Material, lot.material_id) if lot.material_id else None
+        take, take_target = _take(lot, mat)
         if take > 0:
             plan.append((lot, take))
             reserved[lot.lot_id] = reserved.get(lot.lot_id, 0.0) + take
-        remaining = round(remaining - take, 4)
+        remaining = round(remaining - take_target, 4)
     else:
-        for lot in _workshop_fefo_lots(db, material_code, as_of):
+        lots = _workshop_fefo_lots(db, material_code, as_of)
+        member_ids = {l.material_id for l in lots if l.material_id}
+        materials_by_id = {m.material_id: m for m in db.execute(
+            select(Material).where(Material.material_id.in_(member_ids))).scalars().all()} if member_ids else {}
+        for lot in lots:
             if remaining <= 1e-9:
                 break
-            take = min(remaining, max(_effective_qty(lot, reserved), 0.0))
+            take, take_target = _take(lot, materials_by_id.get(lot.material_id))
             if take <= 0:
                 continue
             plan.append((lot, take))
             reserved[lot.lot_id] = reserved.get(lot.lot_id, 0.0) + take
-            remaining = round(remaining - take, 4)
+            remaining = round(remaining - take_target, 4)
     if remaining > 1e-6:
         hint = " (tính theo tồn kho phân xưởng tại thời điểm mẻ bắt đầu nấu)" if as_of is not None else ""
         raise DomainError(
@@ -733,11 +766,7 @@ def adjust_actual(db: Session, batch_id: str, material_code: str, new_actual: fl
         for edge in edges:
             if not edge.quantity:
                 continue
-            # with_for_update(): khóa hàng trước khi đọc lot.quantity — 2 request hoàn lại/cấp
-            # liệu gần như đồng thời trên CÙNG lô có thể cùng đọc quantity cũ (2026-09-03, audit
-            # Kho công ty/phân xưởng).
-            lot = db.execute(select(MaterialLot).where(
-                MaterialLot.lot_id == edge.from_id).with_for_update()).scalar_one_or_none()
+            lot = db.get(MaterialLot, edge.from_id)
             if not lot or bom.material_code_for_lot(db, lot) not in refund_codes:
                 continue
             candidates.append((edge, lot))
@@ -765,7 +794,7 @@ def adjust_actual(db: Session, batch_id: str, material_code: str, new_actual: fl
                     "chuyển/xuất kho) sau khi mẻ này tiêu thụ — không thể hoàn lại, sẽ làm sai "
                     "lệch tồn kho.")
         for edge, lot, take in plan_refund:
-            lot.quantity = round(lot.quantity + take, 4)
+            lot = warehouse_svc._adjust_lot_quantity_atomic(db, lot.lot_id, take)
             if lot.status == LotStatus.CONSUMED.value:
                 lot.status = LotStatus.AVAILABLE.value
             edge.quantity = round(edge.quantity - take, 4)

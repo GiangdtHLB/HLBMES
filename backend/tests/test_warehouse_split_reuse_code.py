@@ -229,3 +229,30 @@ def test_trace_by_lot_code_multiple_rows_does_not_crash(client, admin_h, thukho_
     assert fwd.json()["id"] != child_id
     child_codes = [c["id"] for c in fwd.json().get("children", [])]
     assert child_id in child_codes
+
+
+def test_trace_by_lot_code_unrelated_duplicate_across_years_is_ambiguous(client, admin_h, thukho_h):
+    """lot_code chỉ unique theo (lot_year, location) (uq_material_lot_year_code_location) — 2 lô
+    HOÀN TOÀN không liên quan (khác vật tư, khác năm, KHÔNG cùng 1 lần tách kho) vẫn có thể tình
+    cờ trùng đúng mã. Lọc split/transfer trong find_node() không giúp được gì ở đây (2 dòng không
+    hề nối với nhau qua cạnh split nào) — KHÔNG được đoán đại 1 dòng khi truy xuất/thu hồi (audit
+    2026-12, lỗi #4 "ultrareview": "matches[0] không có ORDER BY, dừng ở loại node đầu tiên khớp"
+    -> rủi ro thu hồi nhầm lô khác năm). Phải trả 409 kèm candidates để chọn đúng lô."""
+    mat_a = _create_material(client, admin_h, "REUSE-10A")
+    mat_b = _create_material(client, admin_h, "REUSE-10B")
+    old_date = (utcnow() - timedelta(days=400)).isoformat()
+    old = client.post("/api/warehouse/receive", headers=admin_h,
+                      json={"lot_code": "LOT-REUSE-DUP", "material_id": mat_a, "quantity": 50,
+                            "uom": "kg", "received_at": old_date, "is_opening_balance": True})
+    assert old.status_code == 200, old.text
+    new_lot_id = _receive(client, thukho_h, mat_b, "LOT-REUSE-DUP", 30)
+    assert old.json()["lot_id"] != new_lot_id
+
+    r = client.get("/api/trace/backward", headers=admin_h, params={"code": "LOT-REUSE-DUP"})
+    assert r.status_code == 409, r.text
+    body = r.json()
+    assert body["ambiguous"] is True
+    assert len(body["candidates"]) == 2
+    assert all(c["type"] == "lot" for c in body["candidates"])
+    years = {c["year"] for c in body["candidates"]}
+    assert len(years) == 2  # đúng 2 năm khác nhau, không bị gộp nhầm

@@ -191,7 +191,10 @@ def list_lots(db: Session) -> list:
 
 def build_pallet(db: Session, payload: dict, user: User) -> Pallet:
     require_perm(user, "warehouse.receive")
-    return _build_pallet(db, payload, user, source="manual")
+    pallet = _build_pallet(db, payload, user, source="manual")
+    db.commit()
+    db.refresh(pallet)
+    return pallet
 
 
 def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual") -> Pallet:
@@ -204,14 +207,32 @@ def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual"
     duyệt KCS/Giám đốc SX, không link genealogy về lô chiết) hay "production" (đã qua đủ 2 bước
     duyệt qua release_pack_lot_to_wms). KHÔNG dùng để chặn quyền — người dùng đã xác nhận giữ
     nguyên khả năng đóng pallet thủ công (audit rủi ro 2026-09-15), chỉ cần phân biệt rõ khi
-    xem danh sách/kiểm toán."""
+    xem danh sách/kiểm toán.
+
+    CHỈ flush() — KHÔNG commit() ở đây (rà soát 2026-12, lỗi #13 "ultrareview"): release_pack_
+    lot_to_wms() gọi hàm này NHIỀU LẦN trong 1 vòng lặp (tối đa 500 pallet/lần, xem giới hạn an
+    toàn ở đó) để tạo nhiều pallet cho 1 lần duyệt — commit() RIÊNG từng pallet khiến pallet #1..
+    k-1 đã ghi CỨNG xuống CSDL trước khi pallet #k lỡ trùng mã (xem stamp/new_id bên dưới) raise
+    IntegrityError giữa chừng, để lại các pallet ĐÃ tạo xong KẸT ở status="building" (không bao
+    giờ được gán location/chuyển "stored", không link genealogy — vì đoạn code đó nằm NGOÀI hàm
+    này, chạy SAU mỗi lần gọi) — vừa là pallet mồ côi vĩnh viễn, vừa khiến tồn kho thành phẩm
+    (đếm theo case_count của pallet tồn tại trong bảng, bất kể status) tăng ảo. Người gọi (cả
+    build_pallet() lẫn release_pack_lot_to_wms(), hàm sau ĐÃ SẴN 1 db.commit() cuối vòng lặp) tự
+    commit() đúng 1 lần — cả mẻ pallet thành công hết hoặc rollback sạch hết (all-or-nothing),
+    không còn pallet dở dang nếu va trùng mã giữa chừng.
+
+    stamp: new_id()[:8] (32 bit ngẫu nhiên, thay vì 4 ký tự hex = 16 bit cũ — 65.536 giá trị/
+    ngày khiến xác suất trùng ở quy mô ~150-500 pallet/ngày lên tới 16-85%, theo nghịch lý ngày
+    sinh nhật) — không loại bỏ hoàn toàn khả năng trùng (vẫn còn `unique=True` ở DB chặn đúng),
+    chỉ giảm xuống mức không đáng kể (~0,003% ở 500 pallet/ngày) để all-or-nothing ở trên hiếm
+    khi thật sự phải kích hoạt."""
     n = int(payload.get("case_count", 0) or 0)
     upc = int(payload.get("units_per_case", 24) or 24)
     if n <= 0:
         raise DomainError("Số case phải > 0.")
     if upc <= 0:
         raise DomainError("Số lượng/case (units_per_case) phải > 0.")
-    stamp = f"{utcnow():%y%m%d}-{new_id()[:4].upper()}"
+    stamp = f"{utcnow():%y%m%d}-{new_id()[:8].upper()}"
     pallet = Pallet(pallet_id=new_id(), pallet_code=f"PLT-{stamp}",
                     product=payload.get("product"), lot_code=payload.get("lot_code"),
                     case_count=n, units_per_case=upc, status="building", source=source,
@@ -223,8 +244,7 @@ def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual"
                     product=payload.get("product"), units=upc, lot_code=payload.get("lot_code")))
     record_audit(db, entity_type="pallet", entity_id=pallet.pallet_id, action="build", actor=user,
                  after={"pallet_code": pallet.pallet_code, "cases": n, "units": n * upc, "source": source})
-    db.commit()
-    db.refresh(pallet)
+    db.flush()
     return pallet
 
 

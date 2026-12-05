@@ -27,6 +27,7 @@ quyền gì mới ngoài phạm vi đã có)."""
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..errors import AmbiguousNodeError
 from ..models.batches import BatchExecution
 from ..models.maintenance import Incident
 from . import warehouse as wh
@@ -105,7 +106,12 @@ def get_energy_summary(db: Session) -> dict:
 
 
 def trace_lot(db: Session, code: str) -> dict:
-    node = genealogy.find_node(db, code)
+    try:
+        node = genealogy.find_node(db, code)
+    except AmbiguousNodeError as e:
+        # Mã khớp nhiều lô không liên quan (khác năm/kho) — KHÔNG đoán đại 1 lô (rủi ro truy
+        # xuất/thu hồi sai), trả lại danh sách để AI hỏi lại người dùng muốn xem đúng lô nào.
+        return {"ambiguous": True, "message": str(e), "candidates": e.candidates}
     if not node:
         return {"error": f"Không tìm thấy lô/mẻ có mã {code}"}
     affected = genealogy.recall_affected(db, node[0], node[1])

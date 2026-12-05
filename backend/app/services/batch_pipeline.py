@@ -18,7 +18,7 @@ from sqlalchemy import func, select, true
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import execute_in_chunks, new_id, utcnow
+from ..common import DeviationState, execute_in_chunks, new_id, utcnow
 from ..errors import DomainError, NotFoundError
 from ..models.audit import AuditLog
 from ..models.batch_pipeline import (
@@ -1929,9 +1929,14 @@ def approve_filter_lot(db: Session, filter_lot_id: str, user: User) -> dict:
         raise DomainError("Lô lọc này đã được duyệt.")
     if fl.ended_at is None:
         raise DomainError("Lô lọc đang lọc (chưa kết thúc hết các nguồn) — chỉ duyệt khi đã lọc xong.")
+    # category=fl.category (rà soát 2026-12, lỗi #8 "ultrareview"): thiếu tham số này khiến
+    # required_params_for_stage tự coi như category=None, LOẠI HẲN mọi nhóm chỉ tiêu gán riêng
+    # cho Loại sản phẩm (CATEGORY_SCOPED_STAGES gồm "loc"), KCS có thể ký duyệt dù chưa khai đủ
+    # chỉ tiêu bắt buộc riêng cho category đó — list_pending_stage_declarations đã sửa đúng chỗ
+    # này 2026-10-01 nhưng cổng duyệt thật (đây) thì chưa.
     status = qc_catalog.stage_qc_status(db, "loc", "batch_filter_lot", filter_lot_id,
                                         product_id=fl.product_id, beer_type_id=fl.beer_type_id,
-                                        finished_product_id=fl.finished_product_id)
+                                        finished_product_id=fl.finished_product_id, category=fl.category)
     if status["pending"]:
         raise DomainError(f"Còn thiếu chỉ tiêu bắt buộc (lọc): {', '.join(status['pending'])}.")
     # with_for_update(): khóa lô lọc trước khi ghi qc_approved — 2 lần bấm "Duyệt KCS" gần như
@@ -2315,11 +2320,23 @@ def approve_pack_lot(db: Session, pack_lot_id: str, user: User) -> dict:
     if p.approved:
         raise DomainError("Lô thành phẩm này đã được duyệt.")
     fl = get_filter_lot(db, p.filter_lot_id)
+    # category=fl.category (rà soát 2026-12, lỗi #8 "ultrareview") — mirror approve_filter_lot,
+    # BatchPackLot không tự lưu category, kế thừa từ lô lọc nguồn (fl).
     status = qc_catalog.stage_qc_status(db, "thanh_pham", "batch_pack_lot", pack_lot_id,
                                         product_id=fl.product_id, beer_type_id=fl.beer_type_id,
-                                        finished_product_id=p.finished_product_id)
+                                        finished_product_id=p.finished_product_id, category=fl.category)
     if status["pending"]:
         raise DomainError(f"Còn thiếu chỉ tiêu bắt buộc (thành phẩm): {', '.join(status['pending'])}.")
+    # Có chỉ tiêu FAIL hoặc còn deviation mở trên lô này -> chỉ Trưởng phòng KCS (permission
+    # "quality.capa_approve_kcs", mirror bước duyệt CAPA) mới được duyệt — nhân viên KCS thường
+    # (chỉ có "quality.release") CHƯA đủ thẩm quyền ký trong trường hợp này (yêu cầu người dùng
+    # 2026-12, theo đúng lỗi #3 "ultrareview": trước đây duyệt được bất kể còn FAIL/hold hay
+    # không, rủi ro an toàn thực phẩm — thành phẩm bị giữ vẫn xuất xưởng được).
+    has_open_deviation = db.execute(select(func.count()).select_from(Deviation).where(
+        Deviation.scope_type == "batch_pack_lot", Deviation.scope_id == pack_lot_id,
+        Deviation.state != DeviationState.CLOSED.value)).scalar_one() > 0
+    if status["has_fail"] or has_open_deviation:
+        require_perm(user, "quality.capa_approve_kcs")
     # with_for_update(): khóa lô TP trước khi ghi approved — 2 lần bấm "Duyệt KCS" gần như đồng
     # thời đều có thể qua được check "p.approved" ở trên rồi cùng ghi audit (cùng lớp race đã
     # sửa cho split/update_qty, 2026-09-15).
@@ -2607,7 +2624,19 @@ def _update_material_usage_qty(db: Session, u, new_quantity: float, lot_use_reas
     đó với số lượng mới (giữ nguyên lô đã chọn, không re-plan FIFO sang lô khác — yêu cầu người
     dùng 2026-10-06: "thêm nút sửa, cho sửa số lượng"). Validate đủ tồn TRƯỚC khi đụng DB —
     undo_issue tự commit() riêng nên phải chắc chắn bước xuất lại sau đó sẽ thành công, tránh dở
-    dang (đã hoàn giao dịch cũ nhưng xuất lại số lượng mới thất bại giữa chừng)."""
+    dang (đã hoàn giao dịch cũ nhưng xuất lại số lượng mới thất bại giữa chừng).
+
+    Rà soát 2026-12, lỗi #11 "ultrareview": check tồn ở trên chỉ dùng tồn HIỆN TẠI
+    (`lot.quantity`), trong khi issue() xuất lại ở dòng dưới dùng issued_at=u.supply_date (ngày
+    CŨ) nên tự kiểm tồn AS-OF ngày đó (xem warehouse.py::issue, nhánh issued_at) — 1 số dư HOÀN
+    TOÀN khác, độc lập, có thể THẤP hơn dù tồn hiện tại thừa (có giao dịch khác xen giữa
+    supply_date và bây giờ). Nếu issue() raise ở check as-of đó thì undo_issue() PHÍA TRÊN đã
+    commit() RỒI (không rollback được) nhưng u.quantity/u.movement_id chưa kịp cập nhật — lần sửa
+    sau gọi lại undo_issue() trên CÙNG movement_id đã reversed → dính guard "Giao dịch này đã
+    được hoàn lại trước đó." (strict=True) → kẹt vĩnh viễn. Vá bằng cách tự tính TRƯỚC đúng số dư
+    as-of mà issue() sẽ dùng (cộng lại u.quantity vì số dư as-of hiện tại vẫn đang trừ giao dịch
+    CŨ sắp bị hoàn — còn chính giao dịch hoàn thì được ghi với ts=hiện tại nên không ảnh hưởng số
+    as-of ngày cũ) và raise TRƯỚC khi đụng undo_issue — chưa hoàn gì thì không có gì để kẹt."""
     if not new_quantity or new_quantity <= 0:
         raise DomainError("Số lượng phải > 0.")
     lot = db.get(MaterialLot, u.lot_id)
@@ -2616,6 +2645,13 @@ def _update_material_usage_qty(db: Session, u, new_quantity: float, lot_use_reas
     available_if_returned = lot.quantity + u.quantity
     if new_quantity > available_if_returned + 1e-6:
         raise DomainError(f"Số lượng không hợp lệ (tối đa {available_if_returned}{u.uom}, tính cả phần dòng này đang dùng).")
+    if u.supply_date:
+        balances, _ = warehouse_svc._lot_balances_as_of(db, u.supply_date)
+        as_of_cap = balances.get(u.lot_id, 0.0) + u.quantity
+        if new_quantity > as_of_cap + 1e-6:
+            raise DomainError(
+                f"Số lượng không hợp lệ — lô chỉ đủ tồn {as_of_cap:g}{u.uom} tính đến ngày cấp "
+                f"{u.supply_date:%d/%m/%Y} (tính cả phần dòng này đang dùng).")
     old_quantity = u.quantity
     if abs(new_quantity - old_quantity) < 1e-6:
         return {"quantity": u.quantity, "changed": False}
