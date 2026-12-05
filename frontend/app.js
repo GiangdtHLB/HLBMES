@@ -15486,6 +15486,23 @@ $("li_btn").onclick = doLogin;
 $("li_pass").onkeydown = (e) => { if (e.key === "Enter") doLogin(); };
 $("logout").onclick = doLogout;
 
+// Lấy nhãn nhà máy từ backend (MES_SITE_LABEL, xem config.py) thay vì hardcode "Đông Mai" —
+// 1 codebase chạy nhiều tiến trình, mỗi tiến trình 1 nhà máy (VD Hạ Long) chỉ cần đổi env, không
+// sửa code/HTML. Lỗi mạng thì giữ nguyên nhãn "Đông Mai" mặc định trong HTML, không chặn đăng nhập.
+(async () => {
+  try {
+    const res = await fetch("/api/health");
+    const data = await res.json();
+    if (data.app) document.title = data.app;
+    if (data.site_label) {
+      const loginSub = $("login_site_sub");
+      if (loginSub) loginSub.textContent = data.site_label + " — Hệ thống điều hành sản xuất · đăng nhập";
+      const navSub = $("nav_site_sub");
+      if (navSub) navSub.textContent = data.site_label;
+    }
+  } catch (e) { /* giữ nhãn mặc định trong HTML */ }
+})();
+
 // boot: khôi phục phiên nếu còn token
 (async () => {
   if (TOKEN) {
