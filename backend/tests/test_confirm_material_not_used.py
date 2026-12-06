@@ -28,7 +28,13 @@ def _seeded():
 
 
 @pytest.fixture(scope="module")
-def client():
+def client(_seeded):
+    # Rà soát 2026-12 (hậu "ultrareview"): phải khai rõ phụ thuộc _seeded — file này còn có
+    # fixture autouse khác ở scope "function" (_cleanup_dangling_batches, phụ thuộc client/
+    # admin_h); khi đó thứ tự khởi tạo fixture của pytest không còn đảm bảo _seeded (autouse,
+    # scope "module", KHÔNG khai tham số) chạy trước client/admin_h cùng scope — pytest xếp
+    # theo thứ tự fixture được "khám phá" trong đồ thị phụ thuộc, không chỉ theo scope. Thiếu
+    # dòng này, login ở admin_h có thể chạy trước seed_mod.seed() → "no such table: app_user".
     return TestClient(app)
 
 

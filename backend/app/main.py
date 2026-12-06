@@ -12,9 +12,9 @@ from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import APP_NAME, CORS_ORIGINS, FRONTEND_DIR, HSTS
+from .config import APP_NAME, CORS_ORIGINS, FRONTEND_DIR, HSTS, SITE_LABEL
 from .database import init_db
-from .errors import DomainError, NotFoundError, PermissionError_
+from .errors import AmbiguousNodeError, DomainError, NotFoundError, PermissionError_
 from . import metrics_prom
 from .logging_config import configure_logging, get_logger, request_id_var
 from .ratelimit import check_rate_limit
@@ -179,6 +179,12 @@ async def _perm(_: Request, exc: PermissionError_):
     return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
+@app.exception_handler(AmbiguousNodeError)
+async def _ambiguous_node(_: Request, exc: AmbiguousNodeError):
+    return JSONResponse(status_code=409,
+                        content={"detail": str(exc), "ambiguous": True, "candidates": exc.candidates})
+
+
 # ---- Routers ----
 for r in (auth, master, workorders, recipes, formula, batches, materials, dispense, quality,
           quality_adv, traceability, performance, downtime, warehouse, energy, maintenance,
@@ -201,8 +207,8 @@ def health():
     except Exception as e:  # noqa: BLE001 — health không được ném; nhưng PHẢI log
         db_ok = False
         log.error("health DB check failed: %s", e, exc_info=True)
-    return {"status": "ok" if db_ok else "degraded", "app": APP_NAME, "version": "0.1.0-mvp",
-            "db": {"ok": db_ok, "dialect": dialect}, "time": utcnow().isoformat()}
+    return {"status": "ok" if db_ok else "degraded", "app": APP_NAME, "site_label": SITE_LABEL,
+            "version": "0.1.0-mvp", "db": {"ok": db_ok, "dialect": dialect}, "time": utcnow().isoformat()}
 
 
 @app.get("/metrics", tags=["system"])

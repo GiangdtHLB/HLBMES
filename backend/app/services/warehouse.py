@@ -262,11 +262,23 @@ def receive(db: Session, payload: dict, user: User) -> dict:
         # cột vị trí trong mẫu import) và từ nhiều test fixture chỉ dùng receive() làm bước dựng
         # sẵn tồn kho, không phải để kiểm thử chính bản thân việc nhập kho.
         expiry = payload.get("expiry")
+        uom = payload.get("uom", "kg")
+        # Rà soát 2026-12, lỗi #15 "ultrareview" (CEO đọc được): trước đây nhận thẳng `uom` từ
+        # request không kiểm tra gì — frontend hiện readonly ở mọi màn hình nhập tay (ép khớp
+        # Material.uom), nhưng đó chỉ là ràng buộc UI; gọi thẳng API với `uom` tuỳ ý (kể cả chứa
+        # mã độc HTML/script — xem app.js, 19 chỗ hiển thị `uom` thẳng không esc()) vẫn lưu được
+        # vĩnh viễn vào MaterialLot.uom. Vật tư đã xác định (material_id khớp bản ghi thật) thì
+        # `uom` gửi lên PHẢI khớp Material.uom — không tin thẳng request.
+        if material_id:
+            material = db.get(Material, material_id)
+            if material and uom != material.uom:
+                raise DomainError(
+                    f"Đơn vị tính '{uom}' không khớp đơn vị đã khai báo của vật tư ({material.uom}).")
         lot = MaterialLot(lot_id=new_id(), lot_code=lot_code or _next_lot_code(db, year), lot_year=year,
                           material_id=material_id, lot_type=payload.get("lot_type", "material"),
                           supplier_lot=payload.get("supplier_lot"), supplier_id=payload.get("supplier_id"),
                           unit_price=payload.get("unit_price"), kcs_lot_no=payload.get("kcs_lot_no"),
-                          quantity=qty, uom=payload.get("uom", "kg"), status=LotStatus.AVAILABLE.value,
+                          quantity=qty, uom=uom, status=LotStatus.AVAILABLE.value,
                           expiry=datetime.fromisoformat(expiry) if isinstance(expiry, str) else expiry,
                           location=location, location_id=payload.get("location_id"), created_at=received_dt)
         db.add(lot)
@@ -287,13 +299,24 @@ def receive(db: Session, payload: dict, user: User) -> dict:
 
 
 def _lot_used(db: Session, lot_id: str) -> bool:
-    """Lô đã "dùng" nếu có bất kỳ StockMovement KHÔNG PHẢI receipt nào tham chiếu (issue/
-    return/transfer/adjust) — mọi tiêu thụ thực tế (brew/filter material usage, xuất, điều
-    chuyển...) đều đi qua issue()/transfer() nên luôn để lại 1 StockMovement non-receipt, dùng
-    làm nguồn sự thật duy nhất thay vì dò khắp các bảng usage khác nhau."""
-    n = db.execute(select(func.count()).select_from(StockMovement).where(
-        StockMovement.lot_id == lot_id, StockMovement.movement_type != "receipt")).scalar_one()
-    return n > 0
+    """Lô đã "dùng" nếu (a) có bất kỳ StockMovement KHÔNG PHẢI receipt nào tham chiếu (issue/
+    return/transfer nguyên lô) — đi qua issue()/_move() nên luôn để lại 1 StockMovement non-
+    receipt; HOẶC (b) có bất kỳ GenealogyEdge nào xuất phát TỪ lô này (from_type="lot",
+    from_id=lot_id) — bắt 2 loại "dùng" KHÔNG hề ghi StockMovement nào cả: tiêu thụ cho mẻ sản
+    xuất (services/batches.py::consume_lot chỉ ghi GenealogyEdge(relation=consume), tương tự
+    filter/pack lot material usage) VÀ tách một phần lô (_transfer_lot nhánh cộng-dồn-vào-
+    sibling/tách-dòng-mới bên dưới: StockMovement("transfer") ghi lot_id của LÔ ĐÍCH, không phải
+    lô gốc đang tách — chỉ GenealogyEdge(relation=split, from_id=lô gốc) mới ghi nhận đúng lô
+    gốc). CẦN CẢ HAI điều kiện (OR), không thay (a) bằng (b): issue()/return_stock()/nhánh
+    chuyển-nguyên-lô của _transfer_lot() chỉ ghi StockMovement, KHÔNG ghi GenealogyEdge — bỏ (a)
+    sẽ làm lọt lại đúng lớp lỗi đang vá (rà soát 2026-12, lỗi #2 - "ultrareview" CEO đọc được:
+    "_lot_used bỏ sót tách lô, sửa/xóa phiếu nhập làm sai tồn")."""
+    has_movement = db.execute(select(func.count()).select_from(StockMovement).where(
+        StockMovement.lot_id == lot_id, StockMovement.movement_type != "receipt")).scalar_one() > 0
+    if has_movement:
+        return True
+    return db.execute(select(func.count()).select_from(GenealogyEdge).where(
+        GenealogyEdge.from_type == "lot", GenealogyEdge.from_id == lot_id)).scalar_one() > 0
 
 
 def _lot_touched_since(db: Session, lot_id: str, since_movement_id: str) -> bool:
@@ -330,7 +353,7 @@ def update_receipt(db: Session, movement_id: str, payload: dict, user: User) -> 
         new_qty = float(new_qty)
         if new_qty <= 0:
             raise DomainError("Số lượng phải > 0.")
-        lot.quantity = round(lot.quantity + new_qty - mv.quantity, 4)
+        lot = _adjust_lot_quantity_atomic(db, lot.lot_id, new_qty - mv.quantity)
         mv.quantity = new_qty
     if "supplier_id" in payload:
         lot.supplier_id = payload["supplier_id"]
@@ -371,7 +394,7 @@ def delete_receipt(db: Session, movement_id: str, user: User) -> dict:
         Deviation.scope_type == "lot", Deviation.scope_id == lot.lot_id)).scalar_one() > 0
     if has_qc or has_dev:
         raise DomainError(f"Lô {lot.lot_code} đã được khai báo/duyệt chỉ tiêu chất lượng — không thể xóa nhập kho.")
-    lot.quantity = round(lot.quantity - mv.quantity, 4)
+    lot = _adjust_lot_quantity_atomic(db, lot.lot_id, -mv.quantity)
     remaining_receipts = db.execute(select(func.count()).select_from(StockMovement).where(
         StockMovement.lot_id == lot.lot_id, StockMovement.movement_type == "receipt",
         StockMovement.movement_id != mv.movement_id)).scalar_one()
@@ -463,19 +486,27 @@ def import_opening_balance_materials(db: Session, content: bytes, location: str,
 
 
 def return_stock(db: Session, lot_id: str, quantity: float, user: User, reason: str = None,
-                  skip_perm_check: bool = False) -> dict:
+                  skip_perm_check: bool = False, ts=None) -> dict:
     """Nhập hoàn kho: trả vật tư chưa dùng về lô. skip_perm_check=True khi gọi nội bộ từ
-    undo_issue() với skip_perm_check=True (xem đó)."""
+    undo_issue() với skip_perm_check=True (xem đó).
+
+    `ts` (tuỳ chọn, rà soát 2026-12, lỗi #9 "ultrareview"): ngày hiệu lực của StockMovement
+    "return" — mặc định utcnow() thật nếu không truyền (form "Nhập hoàn kho" tay, routers/
+    warehouse.py). `undo_issue` truyền lại `mv.ts` (ngày hiệu lực GỐC của giao dịch xuất đang
+    hoàn, có thể đã khai lùi ngày qua issue(issued_at=...)) — nếu không, cặp xuất/hoàn trả
+    KHÔNG triệt tiêu nhau khi dựng lại tồn as-of cho các mốc GIỮA ngày xuất gốc và ngày hoàn tác
+    thật, báo tồn THIẾU OAN trong suốt khoảng đó (mirror đúng lớp lỗi đã vá ở undo_fulfill_line/
+    undo_transfer_px_request, xem _transfer_lot's `ts`)."""
     if not skip_perm_check:
         require_perm(user, "warehouse.issue")
     lot = _lock_lot(db, lot_id)
     _assert_location_scope(user, lot.location)
     if quantity <= 0:
         raise DomainError("Số lượng hoàn phải > 0.")
-    lot.quantity = round(lot.quantity + quantity, 4)
+    lot = _adjust_lot_quantity_atomic(db, lot.lot_id, quantity)
     if lot.status == LotStatus.CONSUMED.value:
         lot.status = LotStatus.AVAILABLE.value
-    mv = _move(db, "return", lot, quantity, user, location_to=lot.location, reason=reason)
+    mv = _move(db, "return", lot, quantity, user, ts=ts, location_to=lot.location, reason=reason)
     record_audit(db, entity_type="lot", entity_id=lot.lot_id, action="return", actor=user,
                  after={"quantity": quantity})
     db.commit()
@@ -531,7 +562,7 @@ def issue(db: Session, lot_id: str, quantity: float, user: User, mode: str = "tu
         factory = db.get(FactoryLocation, destination_factory_id)
         if not factory or not factory.active:
             raise DomainError("Nhà máy đích không tồn tại hoặc đã ngừng hoạt động.")
-    lot.quantity = round(lot.quantity - quantity, 4)
+    lot = _adjust_lot_quantity_atomic(db, lot.lot_id, -quantity)
     # So sánh bằng epsilon thay vì `== 0` — trừ dần bằng số thực (float) qua nhiều lần xuất có
     # thể để lại số dư cực nhỏ khác 0 tuyệt đối (VD 1e-13), khiến lô "còn hiện" trong dropdown
     # dù thực tế đã hết; dưới ngưỡng này coi như đã hết và chốt về đúng 0.
@@ -614,10 +645,19 @@ def transfer(db: Session, lot_id: str, quantity: float, location_to: str, user: 
 
 def _transfer_lot(db: Session, lot_id: str, quantity: float, location_to: str, user: User,
                   reason: str = None, mode: str = "sang_ngang", request_id: str = None,
-                  request_line_id: str = None, ts=None, reversal_of: str = None) -> dict:
+                  request_line_id: str = None, ts=None, reversal_of: str = None,
+                  commit: bool = True) -> dict:
     """Logic chuyển vị trí thực sự, KHÔNG kiểm tra `warehouse.issue` — dùng cho các nơi đã tự
     xác thực quyền theo cách khác (vd approve_sang_ngang/undo_sang_ngang: thủ kho phân xưởng
     duyệt qua `warehouse.request` + phạm vi kho, không phải người cầm quyền "xuất kho" chung).
+
+    `commit=False` (rà soát 2026-12, lỗi #7): bỏ qua `db.commit()` cuối hàm — dùng khi caller
+    cần gọi hàm này NHIỀU LẦN trong 1 vòng lặp (tách 1 dòng đề nghị thành nhiều lô FIFO) rồi tự
+    commit 1 LẦN DUY NHẤT sau cùng cho cả lô lẫn trạng thái dòng, tránh để lại trạng thái dở
+    dang (lô 1 đã chuyển+commit thật, nhưng dòng vẫn "pending" mãi) nếu lô sau trong cùng vòng
+    lặp lỗi giữa chừng — xem fulfill_request_line/undo_fulfill_line/fulfill_all_lines. Vẫn
+    `db.flush()` + `db.refresh(mv)` để trả đủ movement_id/location cho caller dùng ngay trong
+    transaction còn mở.
     `ts` (tuỳ chọn): ngày hiệu lực của StockMovement transfer — mặc định utcnow() thật lúc thao
     tác (không truyền); approve_sang_ngang truyền lại "Ngày xuất sang ngang" đã khai ở Kho công
     ty để tồn kho theo ngày (as-of) ở Kho phân xưởng phản ánh đúng ngày đó, thay vì ngày Thủ kho
@@ -689,7 +729,10 @@ def _transfer_lot(db: Session, lot_id: str, quantity: float, location_to: str, u
     record_audit(db, entity_type="lot", entity_id=moved_lot.lot_id, action="transfer", actor=user,
                  after={"from": loc_from, "to": location_to, "quantity": quantity,
                        "split_from": lot.lot_id if moved_lot is not lot else None})
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(mv)
     return {"lot_id": moved_lot.lot_id, "location": moved_lot.location, "movement_id": mv.movement_id}
 
@@ -1739,16 +1782,49 @@ def _lot(db, lot_id):
 
 
 def _lock_lot(db, lot_id):
-    """Mirror _lot() nhưng khóa hàng (SELECT ... FOR UPDATE) — dùng ngay TRƯỚC khi đọc-rồi-ghi
-    MaterialLot.quantity (issue/transfer/return/receive-cộng-dồn/update_receipt/delete_receipt/
-    post_count/undo_count), tuần tự hoá 2 giao dịch gần như đồng thời cùng trừ/cộng 1 lô — trước
-    đây CHỈ dùng db.get()/select() thường, không khóa hàng, có thể mất-cập-nhật (lost update)
-    trên DB có row-lock thật (SQL Server/Postgres — SQLite bỏ qua, xem cùng pattern đã áp dụng ở
-    services/ebr.py/batch_pipeline.py). Chỉ dùng ở các thao tác THỰC SỰ ghi lại quantity — không
-    dùng cho các hàm chỉ đọc (VD relocate_lot chỉ đổi location, không đọc-rồi-ghi số lượng)."""
+    """Mirror _lot() nhưng khóa hàng (SELECT ... FOR UPDATE) — dùng để đọc lô TRƯỚC khi kiểm tra
+    quyền/trạng thái/tồn (early validation). with_for_update() KHÔNG có tác dụng thật trên dialect
+    SQL Server của SQLAlchemy (MSSQLCompiler.for_update_clause() luôn trả chuỗi rỗng — xác nhận
+    bằng cách compile thử câu lệnh dưới 2 dialect) nên hàm này KHÔNG còn là nơi đảm bảo an toàn
+    đồng thời cho quantity — việc đó nay do _adjust_lot_quantity_atomic() đảm nhiệm bằng 1 UPDATE
+    nguyên tử ngay trên CSDL (rà soát 2026-12, lỗi #1: "hai người cấp cùng lúc 30kg cho mẻ A và
+    mẻ B, lô hiện 70kg dù đã xuất 60kg"). Vẫn giữ tên/chỗ gọi cũ vì phần đọc-để-kiểm-tra
+    (status/location/quyền) không đổi — chỉ phần ghi quantity mới chuyển sang hàm atomic."""
     lot = db.execute(select(MaterialLot).where(MaterialLot.lot_id == lot_id).with_for_update()).scalar_one_or_none()
     if not lot:
         raise NotFoundError("Lô không tồn tại.")
+    return lot
+
+
+def _adjust_lot_quantity_atomic(db: Session, lot_id: str, delta: float) -> MaterialLot:
+    """Cộng/trừ MaterialLot.quantity bằng 1 UPDATE nguyên tử ngay trên CSDL (SET quantity =
+    ROUND(quantity + :delta, 4) WHERE lot_id = :id AND quantity + :delta >= -epsilon), kiểm
+    rowcount — THAY cho pattern SELECT...with_for_update() rồi gán lại quantity trong Python.
+    UPDATE nguyên tử đúng bất kể dialect/driver có hỗ trợ lock dòng thật hay không: 2 giao dịch
+    cùng sửa 1 lô luôn tuần tự hoá ở cấp DB (transaction sau phải đợi transaction trước commit/
+    rollback mới được tiếp tục UPDATE cùng dòng), không phụ thuộc with_for_update() (xem _lock_lot).
+
+    delta < 0 mà vượt tồn hiện có (đã bị giao dịch khác trừ trước, dù lúc đọc đầu hàm còn đủ) sẽ
+    làm rowcount=0 — raise DomainError thay vì âm thầm ghi số âm.
+
+    Trả lại MaterialLot đã refresh từ CSDL — LUÔN dùng lại object này (không dùng tiếp object
+    `lot` cũ đã đọc trước khi gọi hàm, giá trị quantity trên đó không còn đáng tin)."""
+    result = db.execute(
+        update(MaterialLot)
+        .where(MaterialLot.lot_id == lot_id, MaterialLot.quantity + delta >= -1e-6)
+        .values(quantity=func.round(MaterialLot.quantity + delta, 4))
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        lot = db.get(MaterialLot, lot_id)
+        if not lot:
+            raise NotFoundError("Lô không tồn tại.")
+        db.refresh(lot)
+        raise DomainError(
+            f"Không đủ tồn ở lô {lot.lot_code} (hiện còn {lot.quantity:g} {lot.uom}) — có thể vừa "
+            "bị giao dịch khác làm thay đổi tồn kho, vui lòng tải lại và thử lại thao tác.")
+    lot = db.get(MaterialLot, lot_id)
+    db.refresh(lot)
     return lot
 
 
@@ -2497,16 +2573,38 @@ def fulfill_request_line(db: Session, request_id: str, line_id: str, user: User,
             raise DomainError(f"Lô {lot_row.lot_code} không phải lô cũ nhất (FIFO) hiện có — bắt buộc nhập lý do chọn khác FIFO.")
         reserved[p_lot_id] = reserved.get(p_lot_id, 0.0) + qty
         plan.append((p_lot_id, qty, p_reason, fifo_ok))
+    # Chốt NGUYÊN TỬ pending->fulfilled NGAY TRƯỚC khi xuất lô nào (rà soát 2026-12, lỗi #10
+    # "ultrareview"): check "line.status" ở trên chỉ đọc thường (db.get), không khóa — 2 lần bấm
+    # "Xuất dòng này" gần như đồng thời đều có thể qua được check đó rồi cùng xuất (chuyển kho dư).
+    # with_for_update() KHÔNG khóa thật trên dialect SQL Server (xem _lock_lot/
+    # _adjust_lot_quantity_atomic, lỗi #1) nên không dùng được — thay bằng 1 UPDATE nguyên tử
+    # WHERE status='pending', kiểm rowcount: chỉ 1 trong N lần gọi "thắng", các lần còn lại
+    # rowcount=0 -> chặn TRƯỚC khi gọi _transfer_lot.
+    fulfilled_at = utcnow()
+    claimed = db.execute(
+        update(MaterialRequestLine)
+        .where(MaterialRequestLine.line_id == line.line_id, MaterialRequestLine.status == "pending")
+        .values(status="fulfilled", fulfilled_by=user.username, fulfilled_at=fulfilled_at)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Dòng vật tư này vừa được xử lý bởi 1 thao tác khác gần như đồng thời — thử tải lại.")
+    line.status, line.fulfilled_by, line.fulfilled_at = "fulfilled", user.username, fulfilled_at
     results, overall_fifo_ok, combined_reason = [], True, None
     for p_lot_id, qty, p_reason, fifo_ok in plan:
-        result = transfer(db, p_lot_id, qty, location_to, user, mode="xuat_theo_de_nghi",
-                          reason=f"Xuất theo đề nghị {req.request_code} (dòng {line.seq + 1})",
-                          request_id=req.request_id, request_line_id=line.line_id,
-                          ts=req.requested_receipt_date)
+        # commit=False (rà soát 2026-12, lỗi #7): trước đây mỗi lô tự commit ngay trong vòng lặp
+        # trong khi line.status chỉ commit SAU KHI xong hết — lỗi giữa chừng (vd lô sau không đủ
+        # tồn) để lại lô TRƯỚC đã chuyển+commit thật nhưng dòng vẫn kẹt "pending" mãi, dễ bị duyệt
+        # lại/chuyển dư. Nay gộp mọi lô của dòng này + đổi trạng thái vào ĐÚNG 1 transaction,
+        # commit 1 lần ở cuối hàm.
+        result = _transfer_lot(db, p_lot_id, qty, location_to, user, mode="xuat_theo_de_nghi",
+                               reason=f"Xuất theo đề nghị {req.request_code} (dòng {line.seq + 1})",
+                               request_id=req.request_id, request_line_id=line.line_id,
+                               ts=req.requested_receipt_date, commit=False)
         results.append(result)
         overall_fifo_ok = overall_fifo_ok and fifo_ok
         combined_reason = combined_reason or p_reason
-    line.status = "fulfilled"
+    # line.status/fulfilled_by/fulfilled_at đã chốt nguyên tử ở trên (lỗi #10) — không gán lại.
     # Dùng lot_id TRẢ VỀ từ transfer() của LƯỢT CUỐI, không phải lot_id truyền vào — nếu quantity
     # < tồn của lô gốc, transfer() tách 1 lô mới mang đúng quantity đã xuất; lot_id gốc lúc này
     # vẫn còn nằm ở kho cũ với phần dư, không phải lô thực sự đã sang Kho phân xưởng. Danh sách
@@ -2514,8 +2612,6 @@ def fulfill_request_line(db: Session, request_id: str, line_id: str, user: User,
     # fulfilled_lot_codes, không lưu được hết vào 1 cột.
     line.fulfilled_lot_id = results[-1]["lot_id"]
     line.fulfilled_qty = line.quantity
-    line.fulfilled_by = user.username
-    line.fulfilled_at = utcnow()
     line.fifo_ok = overall_fifo_ok
     line.reason = combined_reason
     record_audit(db, entity_type="material_request_line", entity_id=line.line_id, action="fulfill",
@@ -2575,9 +2671,11 @@ def undo_fulfill_line(db: Session, request_id: str, line_id: str, user: User) ->
         # khai lùi ngày vào đúng khung đó bị báo THIẾU TỒN OAN dù giao dịch xuất ban đầu đã bị
         # hoàn tác/từ chối từ lâu (bug thực tế phát hiện 2026-09-29, audit 37 lượt hoàn tác trên
         # production — TẤT CẢ đều dính, ảnh hưởng 12 dòng đang chờ xử lý ở 8 phiếu khác nhau).
-        transfer(db, mv.lot_id, mv.quantity, "Kho công ty", user, mode="dieu_chuyen",
-                reason=f"Hoàn tác xuất theo đề nghị {req.request_code} (dòng {line.seq + 1})", ts=mv.ts,
-                reversal_of=mv.movement_id)
+        # commit=False (rà soát 2026-12, lỗi #7) — mirror fulfill_request_line: gộp mọi lô hoàn
+        # tác của dòng này + đổi trạng thái dòng vào đúng 1 transaction, commit 1 lần ở cuối hàm.
+        _transfer_lot(db, mv.lot_id, mv.quantity, "Kho công ty", user, mode="dieu_chuyen",
+                     reason=f"Hoàn tác xuất theo đề nghị {req.request_code} (dòng {line.seq + 1})", ts=mv.ts,
+                     reversal_of=mv.movement_id, commit=False)
         mv.reversed = True
     line.status = "pending"
     line.fulfilled_lot_id = None
@@ -2707,10 +2805,14 @@ def fulfill_all_lines(db: Session, request_id: str, user: User,
             continue
         result = None
         for lot, take in plan:
-            result = transfer(db, lot.lot_id, take, location_to, user, mode="xuat_theo_de_nghi",
-                              reason=f"Xuất theo đề nghị {req.request_code} (dòng {line.seq + 1}, duyệt cả phiếu)",
-                              request_id=req.request_id, request_line_id=line.line_id,
-                              ts=req.requested_receipt_date)
+            # commit=False (rà soát 2026-12, lỗi #7) — mirror fulfill_request_line: 1 dòng có thể
+            # tách nhiều lô FIFO, gộp mọi lô + đổi trạng thái dòng vào đúng 1 transaction, commit
+            # 1 lần ở cuối (dòng dưới) — tầng NGOÀI (lặp qua nhiều DÒNG) vẫn tự commit riêng mỗi
+            # dòng như cũ, không đổi.
+            result = _transfer_lot(db, lot.lot_id, take, location_to, user, mode="xuat_theo_de_nghi",
+                                   reason=f"Xuất theo đề nghị {req.request_code} (dòng {line.seq + 1}, duyệt cả phiếu)",
+                                   request_id=req.request_id, request_line_id=line.line_id,
+                                   ts=req.requested_receipt_date, commit=False)
         line.status = "fulfilled"
         # Dùng lot_id TRẢ VỀ từ transfer() của LƯỢT CUỐI (có thể là lô tách/gộp) — mirror
         # fulfill_request_line; danh sách ĐẦY ĐỦ mọi lô đã dùng (nếu tách nhiều lô) lấy lại từ
@@ -2907,13 +3009,23 @@ def approve_transfer_px_request(db: Session, request_id: str, user: User) -> dic
         raise DomainError(f"Lô {lot.lot_code} hiện không còn ở Kho phân xưởng — có thể đã được "
                           "xử lý bởi thao tác khác.")
     _assert_transfer_date_has_stock(db, lot, req.quantity, "Kho phân xưởng", req.requested_transfer_date)
+    # Chốt NGUYÊN TỬ pending->approved NGAY TRƯỚC khi chuyển kho (rà soát 2026-12, lỗi #10
+    # "ultrareview"): check "req.status" ở trên chỉ đọc thường, không khóa — with_for_update()
+    # KHÔNG khóa thật trên dialect SQL Server (xem _lock_lot/_adjust_lot_quantity_atomic, lỗi #1)
+    # nên không dùng được — thay bằng 1 UPDATE nguyên tử WHERE status='pending', kiểm rowcount.
+    approved_at = utcnow()
+    claimed = db.execute(
+        update(TransferPxRequest)
+        .where(TransferPxRequest.request_id == request_id, TransferPxRequest.status == "pending")
+        .values(status="approved", approved_by=user.username, approved_at=approved_at, reversed=False)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Đề nghị {req.request_code} vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    req.status, req.approved_by, req.approved_at, req.reversed = "approved", user.username, approved_at, False
     result = transfer(db, req.lot_id, req.quantity, "Kho công ty", user, reason=req.reason,
                       mode="dieu_chuyen", ts=req.requested_transfer_date)
     req.movement_id = result["movement_id"]
-    req.status = "approved"
-    req.approved_by = user.username
-    req.approved_at = utcnow()
-    req.reversed = False
     record_audit(db, entity_type="transfer_px_request", entity_id=req.request_id, action="approve", actor=user)
     db.commit()
     db.refresh(req)
@@ -2956,6 +3068,21 @@ def undo_transfer_px_request(db: Session, request_id: str, user: User) -> dict:
     lot_id_to_revert = mv.lot_id if mv else req.lot_id
     if req.movement_id and _lot_touched_since(db, lot_id_to_revert, req.movement_id):
         raise DomainError("Lô đã bị xuất/điều chuyển/tiêu thụ tiếp sau khi nhận — không thể hoàn tác.")
+    # Chốt NGUYÊN TỬ approved->pending NGAY TRƯỚC khi chuyển kho hoàn tác (rà soát 2026-12, lỗi
+    # #10 "ultrareview"): check "req.status" ở trên chỉ đọc thường — with_for_update() KHÔNG khóa
+    # thật trên dialect SQL Server (xem _lock_lot/_adjust_lot_quantity_atomic, lỗi #1) nên không
+    # dùng được — thay bằng 1 UPDATE nguyên tử WHERE status='approved', kiểm rowcount: bấm đúp
+    # "Hoàn tác" gần như đồng thời chỉ 1 lần "thắng", lần còn lại bị chặn trước khi transfer().
+    claimed = db.execute(
+        update(TransferPxRequest)
+        .where(TransferPxRequest.request_id == request_id, TransferPxRequest.status == "approved")
+        .values(status="pending", approved_by=None, approved_at=None, movement_id=None, reversed=True)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Đề nghị {req.request_code} vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    req.status, req.approved_by, req.approved_at = "pending", None, None
+    req.movement_id, req.reversed = None, True
     # ts=mv.ts (mirror undo_fulfill_line, sửa cùng ngày 2026-09-29): nếu không truyền, transfer()
     # mặc định lấy "bây giờ" — cặp điều chuyển/hoàn tác sẽ KHÔNG triệt tiêu nhau khi dựng lại tồn
     # as-of ở các mốc GIỮA 2 ngày đó (bug thực tế phát hiện qua audit vật tư 2NC02, phiếu
@@ -2968,11 +3095,6 @@ def undo_transfer_px_request(db: Session, request_id: str, user: User) -> dict:
         # undo_fulfill_line/undo_issue) — trước đây chỉ set req.reversed (bản ghi đề nghị), bỏ sót
         # cờ này trên StockMovement (audit 2026-10-04).
         mv.reversed = True
-    req.status = "pending"
-    req.approved_by = None
-    req.approved_at = None
-    req.movement_id = None
-    req.reversed = True
     record_audit(db, entity_type="transfer_px_request", entity_id=req.request_id, action="undo", actor=user)
     db.commit()
     db.refresh(req)
@@ -3144,17 +3266,27 @@ def approve_transfer_kcpx_request(db: Session, request_id: str, workshop_locatio
         raise DomainError(f"Lô {lot.lot_code} đang chờ KCS khai báo/duyệt chỉ tiêu chất lượng — "
                           "chưa thể nhận vào Kho phân xưởng.")
     _assert_transfer_date_has_stock(db, lot, req.quantity, "Kho công ty", req.requested_transfer_date)
+    # Chốt NGUYÊN TỬ pending->approved NGAY TRƯỚC khi chuyển kho (rà soát 2026-12, lỗi #10
+    # "ultrareview") — xem comment ở approve_transfer_px_request (with_for_update() không khóa
+    # thật trên SQL Server, lỗi #1).
+    approved_at = utcnow()
+    claimed = db.execute(
+        update(TransferKcPxRequest)
+        .where(TransferKcPxRequest.request_id == request_id, TransferKcPxRequest.status == "pending")
+        .values(status="approved", approved_by=user.username, approved_at=approved_at, reversed=False,
+                workshop_location_id=workshop_location_id)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Đề nghị {req.request_code} vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    req.status, req.approved_by, req.approved_at = "approved", user.username, approved_at
+    req.reversed, req.workshop_location_id = False, workshop_location_id
     result = _transfer_lot(db, req.lot_id, req.quantity, "Kho phân xưởng", user, reason=req.reason,
                            mode="dieu_chuyen_kcpx", ts=req.requested_transfer_date)
     moved_lot = db.get(MaterialLot, result["lot_id"])
     moved_lot.workshop_location_id = workshop_location_id
     moved_lot.location_id = None  # rời khỏi vị trí kho công ty (nếu có)
     req.movement_id = result["movement_id"]
-    req.workshop_location_id = workshop_location_id
-    req.status = "approved"
-    req.approved_by = user.username
-    req.approved_at = utcnow()
-    req.reversed = False
     record_audit(db, entity_type="transfer_kcpx_request", entity_id=req.request_id, action="approve", actor=user)
     db.commit()
     db.refresh(req)
@@ -3190,6 +3322,19 @@ def undo_transfer_kcpx_request(db: Session, request_id: str, user: User) -> dict
     lot_id_to_revert = mv.lot_id if mv else req.lot_id
     if req.movement_id and _lot_touched_since(db, lot_id_to_revert, req.movement_id):
         raise DomainError("Lô đã bị xuất/điều chuyển/tiêu thụ tiếp sau khi nhận — không thể hoàn tác.")
+    # Chốt NGUYÊN TỬ approved->pending NGAY TRƯỚC khi chuyển kho hoàn tác (rà soát 2026-12, lỗi
+    # #10 "ultrareview") — xem comment ở undo_transfer_px_request.
+    claimed = db.execute(
+        update(TransferKcPxRequest)
+        .where(TransferKcPxRequest.request_id == request_id, TransferKcPxRequest.status == "approved")
+        .values(status="pending", approved_by=None, approved_at=None, movement_id=None,
+                workshop_location_id=None, reversed=True)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Đề nghị {req.request_code} vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    req.status, req.approved_by, req.approved_at = "pending", None, None
+    req.movement_id, req.workshop_location_id, req.reversed = None, None, True
     # ts=mv.ts — xem giải thích ở undo_transfer_px_request (mirror hệt, cùng bug; đây chính là
     # nguyên nhân bug thực tế phát hiện ở vật tư 2NC02, phiếu DCKP-20260911-00844).
     result = transfer(db, lot_id_to_revert, req.quantity, "Kho công ty", user,
@@ -3201,12 +3346,6 @@ def undo_transfer_kcpx_request(db: Session, request_id: str, user: User) -> dict
         # Đánh dấu ĐÃ hoàn tác trên chính StockMovement gốc — mirror undo_fulfill_line/undo_issue
         # (audit 2026-10-04, xem giải thích ở undo_transfer_px_request).
         mv.reversed = True
-    req.status = "pending"
-    req.approved_by = None
-    req.approved_at = None
-    req.movement_id = None
-    req.workshop_location_id = None
-    req.reversed = True
     record_audit(db, entity_type="transfer_kcpx_request", entity_id=req.request_id, action="undo", actor=user)
     db.commit()
     db.refresh(req)
@@ -3299,6 +3438,21 @@ def approve_sang_ngang(db: Session, request_id: str, user: User) -> dict:
     if lot.status == LotStatus.ON_HOLD.value:
         raise DomainError(f"Lô {lot.lot_code} đang chờ KCS khai báo/duyệt chỉ tiêu chất lượng — "
                           "chưa thể nhận vào Kho phân xưởng.")
+    # Chốt NGUYÊN TỬ pending->approved NGAY TRƯỚC khi chuyển kho (rà soát 2026-12, lỗi #10
+    # "ultrareview" — hàm report nêu đích danh): check "req.status" ở trên chỉ đọc thường —
+    # with_for_update() KHÔNG khóa thật trên dialect SQL Server (xem _lock_lot/
+    # _adjust_lot_quantity_atomic, lỗi #1) nên không dùng được — thay bằng 1 UPDATE nguyên tử
+    # WHERE status='pending', kiểm rowcount.
+    approved_at = utcnow()
+    claimed = db.execute(
+        update(SangNgangRequest)
+        .where(SangNgangRequest.request_id == request_id, SangNgangRequest.status == "pending")
+        .values(status="approved", approved_by=user.username, approved_at=approved_at, reversed=False)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Đề nghị {req.request_code} vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    req.status, req.approved_by, req.approved_at, req.reversed = "approved", user.username, approved_at, False
     # Giao dịch transfer dùng chính "Ngày xuất sang ngang" (received_at, ts của receipt gốc ở
     # Kho công ty — có thể đã khai lùi ngày) làm ts hiệu lực, KHÔNG phải lúc Thủ kho phân xưởng
     # bấm Duyệt — để "Xem tồn kho theo 1 ngày" ở Kho phân xưởng phản ánh đúng ngày vật tư thật sự
@@ -3312,10 +3466,6 @@ def approve_sang_ngang(db: Session, request_id: str, user: User) -> dict:
     result = _transfer_lot(db, req.lot_id, req.quantity, "Kho phân xưởng", user, reason=req.reason,
                            mode="sang_ngang", ts=receipt_ts)
     req.movement_id = result["movement_id"]
-    req.status = "approved"
-    req.approved_by = user.username
-    req.approved_at = utcnow()
-    req.reversed = False
     record_audit(db, entity_type="sang_ngang_request", entity_id=req.request_id, action="approve", actor=user)
     db.commit()
     db.refresh(req)
@@ -3425,6 +3575,18 @@ def undo_sang_ngang(db: Session, request_id: str, user: User) -> dict:
     lot_id_to_revert = mv.lot_id if mv else req.lot_id
     if req.movement_id and _lot_touched_since(db, lot_id_to_revert, req.movement_id):
         raise DomainError("Lô đã bị xuất/điều chuyển/tiêu thụ tiếp sau khi nhận — không thể hoàn tác.")
+    # Chốt NGUYÊN TỬ approved->pending NGAY TRƯỚC khi chuyển kho hoàn tác (rà soát 2026-12, lỗi
+    # #10 "ultrareview") — xem comment ở undo_transfer_px_request.
+    claimed = db.execute(
+        update(SangNgangRequest)
+        .where(SangNgangRequest.request_id == request_id, SangNgangRequest.status == "approved")
+        .values(status="pending", approved_by=None, approved_at=None, movement_id=None, reversed=True)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError(f"Đề nghị {req.request_code} vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    req.status, req.approved_by, req.approved_at = "pending", None, None
+    req.movement_id, req.reversed = None, True
     # ts=mv.ts — xem giải thích ở undo_transfer_px_request (mirror hệt, cùng bug).
     _transfer_lot(db, lot_id_to_revert, req.quantity, "Kho công ty", user,
                  reason=f"Hoàn tác xuất sang ngang {req.request_code}", mode="sang_ngang",
@@ -3433,11 +3595,6 @@ def undo_sang_ngang(db: Session, request_id: str, user: User) -> dict:
         # Đánh dấu ĐÃ hoàn tác trên chính StockMovement gốc — mirror undo_fulfill_line/undo_issue
         # (audit 2026-10-04, xem giải thích ở undo_transfer_px_request).
         mv.reversed = True
-    req.status = "pending"
-    req.approved_by = None
-    req.approved_at = None
-    req.movement_id = None
-    req.reversed = True
     record_audit(db, entity_type="sang_ngang_request", entity_id=req.request_id, action="undo", actor=user)
     db.commit()
     db.refresh(req)
@@ -3488,8 +3645,11 @@ def undo_issue(db: Session, movement_id: str, user: User, strict: bool = True,
         raise DomainError("Giao dịch này đã được hoàn lại trước đó.")
     if mv.mode == "dieu_chuyen_nha_may":
         require_role(user, Role.ADMIN)
+    # ts=mv.ts (rà soát 2026-12, lỗi #9) — xem docstring return_stock: không truyền sẽ mặc định
+    # utcnow() thật, làm cặp xuất/hoàn trả không triệt tiêu nhau khi dựng lại tồn as-of cho các
+    # mốc giữa ngày xuất GỐC (có thể đã khai lùi) và ngày bấm "Hoàn tác" thật.
     result = return_stock(db, mv.lot_id, mv.quantity, user, reason=f"Hoàn lại xuất kho (giao dịch {mv.movement_id})",
-                          skip_perm_check=skip_perm_check)
+                          skip_perm_check=skip_perm_check, ts=mv.ts)
     mv.reversed = True
     new_mv = db.get(StockMovement, result["movement_id"])
     new_mv.reversal_of = mv.movement_id
@@ -3910,12 +4070,14 @@ def _adjust_loc_kwargs(location: str, increase: bool) -> dict:
 
 def post_count(db: Session, count_id: str, user: User) -> dict:
     """Chốt phiếu kiểm kê: với mỗi dòng đã điền counted_qty và có lệch so với system_qty, ghi
-    1 StockMovement(movement_type="adjust") làm sổ cái rồi cập nhật thẳng MaterialLot.quantity
-    = counted_qty (MaterialLot.quantity là nguồn sự thật duy nhất về tồn — xem stock_on_hand).
-    "adjust" có sign=0 trong received/issued aggregation (services/warehouse.py::inventory_report)
-    nên không làm lệch báo cáo nhập/xuất trong kỳ. Dấu TĂNG/GIẢM của mỗi lượt vẫn được ghi lại
-    qua location_from/location_to (xem _adjust_loc_kwargs) để các báo cáo as-of/Thẻ kho dựng lại
-    đúng, dù không tính vào báo cáo nhập/xuất trong kỳ."""
+    1 StockMovement(movement_type="adjust") làm sổ cái rồi CỘNG delta (counted_qty - system_qty)
+    vào MaterialLot.quantity HIỆN TẠI qua _adjust_lot_quantity_atomic() — KHÔNG ghi đè thẳng
+    = counted_qty (rà soát 2026-12, lỗi #5: ghi đè sẽ xóa mất mọi phiếu nhập/xuất/điều chuyển
+    THẬT xảy ra giữa lúc tạo phiếu kiểm kê và lúc chốt, tạo tồn ảo). "adjust" có sign=0 trong
+    received/issued aggregation (services/warehouse.py::inventory_report) nên không làm lệch
+    báo cáo nhập/xuất trong kỳ. Dấu TĂNG/GIẢM của mỗi lượt vẫn được ghi lại qua location_from/
+    location_to (xem _adjust_loc_kwargs) để các báo cáo as-of/Thẻ kho dựng lại đúng, dù không
+    tính vào báo cáo nhập/xuất trong kỳ."""
     require_perm(user, "warehouse.receive")
     count = _get_count(db, count_id)
     _assert_location_scope(user, count.location)
@@ -3936,11 +4098,12 @@ def post_count(db: Session, count_id: str, user: User) -> dict:
             continue
         # system_qty chỉ là ảnh chụp tồn lúc TẠO phiếu (create_count) — không khóa lô trong suốt
         # thời gian đếm thực tế (có thể kéo dài nhiều ngày), nên 1 phiếu nhập/xuất/điều chuyển
-        # THẬT hoàn toàn có thể xảy ra trên lô này sau đó. Trước đây khoản chênh do phiếu thật
-        # đó gây ra bị "nuốt" âm thầm vào biên độ kiểm kê, không để lại dấu vết (audit rủi ro
-        # 2026-09-15). KHÔNG chặn chốt phiếu (chưa có cơ chế hủy phiếu kiểm kê draft để làm lại
-        # nếu bị chặn ở đây) — chỉ đánh dấu rõ trong lý do StockMovement + kết quả trả về để
-        # người duyệt biết mà đối chiếu thủ công thay vì mất dấu hoàn toàn.
+        # THẬT hoàn toàn có thể xảy ra trên lô này sau đó. Vẫn KHÔNG chặn chốt phiếu (chưa có cơ
+        # chế hủy phiếu kiểm kê draft để làm lại nếu bị chặn ở đây) — chỉ đánh dấu rõ trong lý do
+        # StockMovement + kết quả trả về để người duyệt biết mà đối chiếu thủ công. Nhưng KHÁC
+        # trước: diff giờ được CỘNG vào tồn hiện tại (_adjust_lot_quantity_atomic bên dưới) thay
+        # vì ghi đè = counted_qty, nên phiếu thật xảy ra trong lúc đếm không còn bị "nuốt" mất
+        # (rà soát 2026-12, lỗi #5).
         interim_moves = db.execute(select(func.count()).select_from(StockMovement).where(
             StockMovement.lot_id == line.lot_id, StockMovement.movement_type != "adjust",
             StockMovement.created_at > count.created_at)).scalar_one()
@@ -3949,7 +4112,7 @@ def post_count(db: Session, count_id: str, user: User) -> dict:
         _move(db, "adjust", lot, abs(diff), user,
               reason=f"Kiểm kê {count.count_code}: hệ thống {line.system_qty}{lot.uom} → thực tế {line.counted_qty}{lot.uom}{warn}",
               **_adjust_loc_kwargs(lot.location, diff > 0))
-        lot.quantity = line.counted_qty
+        lot = _adjust_lot_quantity_atomic(db, lot.lot_id, diff)
         adjustments.append({"lot_code": lot.lot_code, "system_qty": line.system_qty,
                             "counted_qty": line.counted_qty, "variance": diff,
                             "interim_movements": interim_moves})
@@ -3984,10 +4147,14 @@ def approve_count(db: Session, count_id: str, user: User) -> dict:
 
 
 def undo_count(db: Session, count_id: str, user: User) -> dict:
-    """Hoàn tác phiếu kiểm kê đã chốt (posted) nhưng CHƯA được duyệt — trả tồn kho (MaterialLot
-    .quantity) về đúng system_qty đã chụp lúc tạo phiếu cho từng dòng đã điều chỉnh, ghi thêm
-    1 StockMovement("adjust") đối ứng làm sổ cái, rồi đưa phiếu về draft để sửa/chốt lại. Bị
-    chặn nếu đã duyệt (approved_by) — duyệt là mốc khóa chặn cuối cùng, không hoàn tác được nữa."""
+    """Hoàn tác phiếu kiểm kê đã chốt (posted) nhưng CHƯA được duyệt — TRỪ LẠI đúng delta (diff =
+    counted_qty - system_qty) mà post_count đã cộng, qua _adjust_lot_quantity_atomic(), KHÔNG
+    ghi đè thẳng quantity = system_qty gốc (rà soát 2026-12, lỗi #5: nếu giữa lúc tạo phiếu và
+    lúc chốt đã có phiếu thật xen giữa — đúng khoảng hở post_count cảnh báo — thì system_qty gốc
+    tự nó cũng không còn khớp tồn thật tại thời điểm chốt nữa; hoàn tác phải lùi đúng phần vừa
+    cộng, không nhảy thẳng về mốc snapshot cũ). Ghi thêm 1 StockMovement("adjust") đối ứng làm sổ
+    cái, rồi đưa phiếu về draft để sửa/chốt lại. Bị chặn nếu đã duyệt (approved_by) — duyệt là
+    mốc khóa chặn cuối cùng, không hoàn tác được nữa."""
     require_perm(user, "warehouse.receive")
     count = _get_count(db, count_id)
     _assert_location_scope(user, count.location)
@@ -3995,6 +4162,24 @@ def undo_count(db: Session, count_id: str, user: User) -> dict:
         raise DomainError("Chỉ có thể hoàn tác phiếu đã chốt (posted).")
     if count.approved_by:
         raise DomainError("Phiếu kiểm kê này đã được duyệt — không thể hoàn tác.")
+    # Chốt NGUYÊN TỬ posted->draft NGAY TRƯỚC khi trừ lại tồn cho từng lô (rà soát 2026-12, lỗi
+    # #10 "ultrareview"): check "count.status" ở trên chỉ đọc thường — with_for_update() KHÔNG
+    # khóa thật trên dialect SQL Server (xem _lock_lot/_adjust_lot_quantity_atomic, lỗi #1) nên
+    # không dùng được — thay bằng 1 UPDATE nguyên tử WHERE status='posted', kiểm rowcount. Dù mỗi
+    # lần trừ từng lô tự nó đã atomic (lỗi #5), 2 lần bấm "Hoàn tác" gần như đồng thời vẫn có thể
+    # CÙNG tính lại `diff` rồi CÙNG trừ — chốt claim ở cấp phiếu mới chặn được lần gọi thứ 2 TRƯỚC
+    # khi vào vòng lặp. Giữ `posted_at` CŨ lại (dùng cho check "interim" bên dưới) vì claim đã
+    # xóa posted_at trên `count` ngay sau đây.
+    posted_at_before = count.posted_at
+    claimed = db.execute(
+        update(StockCount)
+        .where(StockCount.count_id == count_id, StockCount.status == "posted")
+        .values(status="draft", posted_by=None, posted_at=None)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        raise DomainError("Phiếu kiểm kê này vừa được xử lý bởi 1 thao tác khác gần như đồng thời.")
+    count.status, count.posted_by, count.posted_at = "draft", None, None
     lines = db.execute(select(StockCountLine).where(StockCountLine.count_id == count_id)).scalars().all()
     reverted = []
     for line in lines:
@@ -4014,7 +4199,7 @@ def undo_count(db: Session, count_id: str, user: User) -> dict:
         # không thể hoàn tác").
         interim = db.execute(select(func.count()).select_from(StockMovement).where(
             StockMovement.lot_id == line.lot_id, StockMovement.movement_type != "adjust",
-            StockMovement.created_at > count.posted_at)).scalar_one()
+            StockMovement.created_at > posted_at_before)).scalar_one()
         if interim:
             raise DomainError(
                 f"Lô {lot.lot_code} đã có {interim} phiếu nhập/xuất/điều chuyển thật xảy ra sau "
@@ -4022,11 +4207,9 @@ def undo_count(db: Session, count_id: str, user: User) -> dict:
         _move(db, "adjust", lot, abs(diff), user,
               reason=f"Hoàn tác kiểm kê {count.count_code}: thực tế {line.counted_qty}{lot.uom} → hệ thống {line.system_qty}{lot.uom}",
               **_adjust_loc_kwargs(lot.location, diff < 0))
-        lot.quantity = line.system_qty
-        reverted.append({"lot_code": lot.lot_code, "restored_qty": line.system_qty})
-    count.status = "draft"
-    count.posted_by = None
-    count.posted_at = None
+        lot = _adjust_lot_quantity_atomic(db, lot.lot_id, -diff)
+        reverted.append({"lot_code": lot.lot_code, "restored_qty": lot.quantity})
+    # count.status/posted_by/posted_at đã chốt nguyên tử ở trên (lỗi #10) — không gán lại.
     record_audit(db, entity_type="stock_count", entity_id=count.count_id, action="undo", actor=user,
                 before={"count_code": count.count_code}, after={"reverted": reverted})
     db.commit()

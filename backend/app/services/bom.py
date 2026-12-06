@@ -94,6 +94,21 @@ def codes_for_dispense(db: Session, code: str) -> list[str]:
     return sorted(members) if members else [code]
 
 
+def group_unit_for_dispense(db: Session, code: str) -> str | None:
+    """Đơn vị cần quy đổi VỀ khi cấp liệu cho `code` (dispense.py::_plan_consume) — mã vật tư cụ
+    thể thì chính `uom` của nó (no-op, không đổi hành vi cũ); mã Nhóm vật tư thay thế thì
+    `MaterialAltGroup.unit` (đơn vị chung của cả nhóm, Định mức BOM luôn khai theo đơn vị này —
+    xem models/master.py::MaterialAltGroup.unit, validate_alt_group_unit đã bắt buộc MỌI thành
+    viên khai được đơn vị này lúc tạo/sửa nhóm). Rà soát 2026-12, lỗi #12 "ultrareview": trả về
+    None nếu `code` không khớp gì cả (mã lạ) — dispense._plan_consume coi như không quy đổi,
+    giữ nguyên hành vi hiện tại cho trường hợp này (mirror _convert_member_qty's early-return
+    khi không có target_unit)."""
+    mat = db.execute(select(Material.uom).where(Material.code == code)).scalar_one_or_none()
+    if mat is not None:
+        return mat
+    return db.execute(select(MaterialAltGroup.unit).where(MaterialAltGroup.code == code)).scalar_one_or_none()
+
+
 def _expand_materials(db: Session, materials: list, brew_order_id: str = None,
                       name_by_code: dict = None, alt_groups: dict = None) -> list[dict]:
     """Chuẩn hoá từng dòng BOM (snapshot.materials) thành 1 dòng CỤ THỂ có material_code —

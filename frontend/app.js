@@ -45,9 +45,17 @@ async function api(path, opts = {}) {
   const data = text ? JSON.parse(text) : null;
   // Lỗi 422 validate của FastAPI trả detail dạng MẢNG object Pydantic ({loc,msg,type}), không
   // phải chuỗi — new Error(mảng) sẽ ép kiểu thành "[object Object]" vô nghĩa hiện lên toast.
-  if (!res.ok) throw new Error(data && data.detail
-    ? (Array.isArray(data.detail) ? data.detail.map(d => (d && d.msg) ? d.msg : JSON.stringify(d)).join("; ") : data.detail)
-    : "HTTP " + res.status);
+  if (!res.ok) {
+    const err = new Error(data && data.detail
+      ? (Array.isArray(data.detail) ? data.detail.map(d => (d && d.msg) ? d.msg : JSON.stringify(d)).join("; ") : data.detail)
+      : "HTTP " + res.status);
+    // Giữ lại NGUYÊN body đã parse — đa số nơi gọi chỉ đọc err.message (không đổi hành vi), nhưng
+    // vài endpoint trả thêm field có cấu trúc bên cạnh "detail" (VD AmbiguousNodeError trả
+    // {ambiguous, candidates} — 409 khi mã tra cứu khớp nhiều lô không liên quan, xem GET /trace/*)
+    // mà caller cần đọc để xử lý RIÊNG thay vì chỉ hiện lỗi chung chung (audit 2026-12, lỗi #4).
+    err.body = data;
+    throw err;
+  }
   return data;
 }
 const GET = (p) => api(p);
@@ -648,7 +656,7 @@ VIEWS.dashboard = async function () {
       label: `${e.material_code ? e.material_code + " — " : ""}${e.material_name || ""}${e.material_name || e.material_code ? " · " : ""}lô ${e.lot_code}`,
       value: e.days_left,
       color: EXPIRY_COLOR[e.status] || "var(--muted)",
-      disp: `${e.status === "expired" ? `Quá hạn ${Math.abs(e.days_left)} ngày` : `Còn ${e.days_left} ngày`} · ${e.quantity.toLocaleString("vi-VN")} ${e.uom}`,
+      disp: `${e.status === "expired" ? `Quá hạn ${Math.abs(e.days_left)} ngày` : `Còn ${e.days_left} ngày`} · ${e.quantity.toLocaleString("vi-VN")} ${esc(e.uom)}`,
     }));
   // Tương tự — vẫn hiện biểu đồ khi không có lô NVL nào sắp/đã hết hạn.
   const expiryChartDisplay = expiryChartItems.length ? expiryChartItems : [
@@ -2558,7 +2566,7 @@ async function showBatch(id) {
     completed: ["closed"], closed: [], cancelled: [] }[b.state] || [];
   const transBtns = next.map(n => `<button class="btn sm sec" data-bt="${n}">→ ${n}</button>`).join(" ");
   const avail = lots.filter(l => l.status === "available");
-  const lotOpts = avail.map(l => `<option value="${l.lot_id}">${esc(l.lot_code)} (${l.quantity}${l.uom})</option>`).join("");
+  const lotOpts = avail.map(l => `<option value="${l.lot_id}">${esc(l.lot_code)} (${l.quantity}${esc(l.uom)})</option>`).join("");
   const snap = b.recipe_snapshot || {};
   // Nhóm readings theo tham số cho đường cong lên men.
   const byParam = {};
@@ -2811,7 +2819,7 @@ async function openEBR(batchId) {
   const matRows = (e.materials_display || []).map(l => `<tr class="row-${{dat:"blue",vuot:"red",thieu:"green",chua_dung:""}[l.status] || ""}">
     <td><code class="k">${esc(l.material_code)}</code>${l.material_name ? ` ${esc(l.material_name)}` : ""}</td>
     <td>${l.planned != null ? l.planned + " " + esc(l.uom || "") : ""}</td><td>${l.actual}</td>
-    <td>${(l.lot_codes || []).join(", ")}${l.fifo_ok === false ? ' <span style="color:var(--red)">⚠</span>' : l.fifo_ok === true ? ' <span style="color:var(--green)">✔</span>' : ""}</td>
+    <td>${esc((l.lot_codes || []).join(", "))}${l.fifo_ok === false ? ' <span style="color:var(--red)">⚠</span>' : l.fifo_ok === true ? ' <span style="color:var(--green)">✔</span>' : ""}</td>
     <td>${l.status != null ? badge(EBR_BOM_STATUS_BADGE[l.status] || "planned") + esc(EBR_BOM_STATUS_LABEL[l.status] || l.status) : ""}</td></tr>`).join("");
   // Ngưỡng (lower–upper) cho Kết quả QC + Chỉ tiêu nước nấu (yêu cầu người dùng 2026-09-06:
   // "bổ sung thêm cột ngưỡng giá trị") — dữ liệu đã có sẵn ở cả 2 nguồn (QualityResult.lower_
@@ -5526,7 +5534,7 @@ VIEWS.quality = async function () {
           <td><code class="k">${lotCodeCellHtml(l)}</code>${badge("on_hold")}</td>
           <td class="muted">${esc(matById[l.material_id] ? matById[l.material_id].code : "")}</td>
           <td>${esc(matById[l.material_id] ? matById[l.material_id].name : "")}</td>
-          <td>${l.quantity} ${l.uom}</td><td class="muted">${esc(l.location || "")}</td>
+          <td>${l.quantity} ${esc(l.uom)}</td><td class="muted">${esc(l.location || "")}</td>
           <td class="muted">${nghiepVuByLotId[l.lot_id] || "—"}</td>
           <td class="muted">${fmt(l.created_at)}</td>
           <td><button class="btn sm" data-qclot="${esc(l.lot_id)}">Khai báo / Duyệt</button></td></tr>`).join("") ||
@@ -6063,18 +6071,44 @@ VIEWS.trace = async function () {
   // rõ đang xem kết quả của thao tác truy xuất nào (trước đây màu nút cố định, gây nhầm lẫn).
   const TRACE_BTN_IDS = ["t_back", "t_fwd", "t_recall", "t_record_btn"];
   const setActiveTraceBtn = (activeId) => TRACE_BTN_IDS.forEach(id => $(id).classList.toggle("sec", id !== activeId));
-  const traceGuard = async (fn) => {
+  // Mã lô (lot_code) không unique toàn hệ thống (chỉ unique theo năm+kho, xem services/
+  // warehouse.py::_transfer_lot/receive) — tra theo mã có thể khớp NHIỀU lô hoàn toàn không
+  // liên quan (thường trùng giữa các năm khác nhau). genealogy.find_node() khi đó trả 409 kèm
+  // "candidates" thay vì đoán đại 1 lô (rủi ro thu hồi/truy xuất nhầm lô, audit 2026-12, lỗi #4
+  // "ultrareview"). `qs` là phần query string sau "/trace/<action>?..." — gọi lại bằng
+  // node_type/node_id CHÍNH XÁC (thay vì mã mơ hồ) khi người dùng đã chọn đúng lô ở bảng chọn.
+  const runTrace = async (action, qs, onResult) => {
+    try { await onResult(await GET(`/trace/${action}?${qs}`)); }
+    catch (e) {
+      if (e.body && e.body.ambiguous) renderAmbiguousPicker(e.body.candidates, action, onResult);
+      else $("t_out").innerHTML = `<div class="muted">⚠ Không truy xuất được: ${esc(e.message)}</div>`;
+    }
+  };
+  const renderAmbiguousPicker = (candidates, action, onResult) => {
+    $("t_out").innerHTML = `
+      <div class="muted">⚠ Mã "${esc(code())}" khớp ${candidates.length} lô khác nhau (không cùng 1 lần tách kho — thường trùng mã giữa các năm) — chọn đúng lô cần xem:</div>
+      <table><thead><tr><th>Loại</th><th>Mã</th><th>Năm</th><th>Kho</th><th></th></tr></thead><tbody>
+        ${candidates.map((c, i) => `<tr><td>${esc(TRACE_NODE_LABEL[c.type] || c.type)}</td>
+          <td><code class="k">${esc(c.code)}</code></td><td>${esc(c.year ?? "—")}</td>
+          <td>${esc(c.location || "—")}</td><td><button class="btn sm" data-i="${i}">Xem lô này</button></td></tr>`).join("")}
+      </tbody></table>`;
+    $("t_out").querySelectorAll("button[data-i]").forEach(btn => {
+      btn.onclick = () => {
+        const c = candidates[+btn.dataset.i];
+        runTrace(action, `node_type=${encodeURIComponent(c.type)}&node_id=${encodeURIComponent(c.id)}`, onResult);
+      };
+    });
+  };
+  const traceGuard = (action, onResult) => {
     if (!code()) { $("t_out").innerHTML = `<div class="muted">⚠ Chưa nhập mã lô/mã mẻ.</div>`; return; }
-    try { await fn(); }
-    catch (e) { $("t_out").innerHTML = `<div class="muted">⚠ Không truy xuất được: ${esc(e.message)}</div>`; }
+    return runTrace(action, "code=" + encodeURIComponent(code()), onResult);
   };
   $("t_back").onclick = () => { setActiveTraceBtn("t_back"); $("t_record").innerHTML = "";
-    return traceGuard(async () => renderTree(await GET("/trace/backward?code=" + encodeURIComponent(code())), "Truy ngược")); };
+    return traceGuard("backward", (d) => renderTree(d, "Truy ngược")); };
   $("t_fwd").onclick = () => { setActiveTraceBtn("t_fwd"); $("t_record").innerHTML = "";
-    return traceGuard(async () => renderTree(await GET("/trace/forward?code=" + encodeURIComponent(code())), "Truy xuôi xuất")); };
+    return traceGuard("forward", (d) => renderTree(d, "Truy xuôi xuất")); };
   $("t_recall").onclick = () => { setActiveTraceBtn("t_recall"); $("t_record").innerHTML = "";
-    return traceGuard(async () => {
-    const r = await GET("/trace/recall?code=" + encodeURIComponent(code()));
+    return traceGuard("recall", (r) => {
     $("t_out").innerHTML = `<h2>Recall: ${r.affected_count} lô/mẻ bị ảnh hưởng <span class="muted">(${r.elapsed_ms} ms)</span></h2>
       <table><thead><tr><th>Loại</th><th>Mã</th></tr></thead><tbody>${r.affected.map(a => `<tr><td>${a.type}</td><td><code class="k">${esc(a.code)}</code></td></tr>`).join("") ||
       '<tr><td colspan=2 class="muted">Không có lô nào bị ảnh hưởng.</td></tr>'}</tbody></table>`;
@@ -6082,12 +6116,11 @@ VIEWS.trace = async function () {
   $("t_record_btn").onclick = () => {
     setActiveTraceBtn("t_record_btn");
     $("t_record").innerHTML = "";
-    return traceGuard(async () => {
+    return traceGuard("backward", async (tree) => {
       // Hồ sơ điện tử (EBR) đúng chuẩn của pipeline "Mẻ sản xuất" chỉ neo ở Lô thành phẩm
       // (services/ebr.py::assemble_pack_lot, gộp cả cây genealogy ngược tới mẻ nấu gốc). Nên
       // resolve mã trước để tách đúng nhánh — cùng cách "Truy ngược" đã resolve
       // (genealogy.find_node), không tốn thêm gì.
-      const tree = await GET("/trace/backward?code=" + encodeURIComponent(code()));
       if (tree.type === "batch_pack_lot") {
         // Hiển thị TRỰC TIẾP ngay trên trang (không mở popup), cùng cách hiển thị inline mọi
         // kết quả khác trên màn Truy xuất. KHÔNG hiện nút Ký điện tử/Phê duyệt & khóa hồ sơ ở
@@ -6472,7 +6505,7 @@ async function lotOptions(db, onlyAvailable, location) {
     .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))   // FIFO: nhập trước hiện trước
     .map(l => {
       const m = matById[l.material_id];
-      return `<option value="${l.lot_id}" data-material="${esc(l.material_id || "")}">${lotCodePlain(l)}${m ? " — " + esc(m.name) : ""} (${l.quantity}${l.uom}, nhập ${fmt(l.created_at)})${l.status === "on_hold" ? " — CHỜ DUYỆT QC" : ""}</option>`;
+      return `<option value="${l.lot_id}" data-material="${esc(l.material_id || "")}">${lotCodePlain(l)}${m ? " — " + esc(m.name) : ""} (${l.quantity}${esc(l.uom)}, nhập ${fmt(l.created_at)})${l.status === "on_hold" ? " — CHỜ DUYỆT QC" : ""}</option>`;
     }).join("");
 }
 
@@ -6650,14 +6683,14 @@ async function loadGiaoData(needAsOf = false) {
     .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
     .map(l => { const m = matByIdGiao[l.material_id];
       const isFifo = l.material_id && !_fifoSeenMat.has(l.material_id); if (l.material_id) _fifoSeenMat.add(l.material_id);
-      return `<option value="${l.lot_id}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${l.uom}, tại ${esc(l.location)})${isFifo ? " — FIFO, lô cũ nhất" : ""}</option>`; }).join("") ||
+      return `<option value="${l.lot_id}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${esc(l.uom)}, tại ${esc(l.location)})${isFifo ? " — FIFO, lô cũ nhất" : ""}</option>`; }).join("") ||
     `<option value="">(không có lô nào ở kho phân xưởng)</option>`;
   _fifoSeenMat.clear();
   const companyLotOptsGiao = allLots.filter(l => l.quantity > 0 && !/phân xưởng/i.test(l.location || "") && l.status !== "on_hold")
     .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
     .map(l => { const m = matByIdGiao[l.material_id];
       const isFifo = l.material_id && !_fifoSeenMat.has(l.material_id); if (l.material_id) _fifoSeenMat.add(l.material_id);
-      return `<option value="${l.lot_id}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${l.uom})${isFifo ? " — FIFO, lô cũ nhất" : ""}</option>`; }).join("") ||
+      return `<option value="${l.lot_id}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${esc(l.uom)})${isFifo ? " — FIFO, lô cũ nhất" : ""}</option>`; }).join("") ||
     `<option value="">(không có lô nào ở kho công ty)</option>`;
   const canEditReceipt = _hasPerm("warehouse.receive");
   const receiptRows = receipts.slice().sort((a, b) => new Date(b.ts) - new Date(a.ts)).map(m => {
@@ -6870,12 +6903,12 @@ VIEWS.warehouse_kc = async function () {
       <tbody>${asOfStock.map(s => { const matLots = (lotsByMatAsOf[s.material_id] || []);
         const shown = matLots.slice(0, LOT_CELL_MAX);
         const rest = matLots.length - shown.length;
-        const lotCell = shown.map(l => `<code class="k">${esc(l.lot_code)}</code> (${l.quantity}${l.uom})`).join(", ") +
+        const lotCell = shown.map(l => `<code class="k">${esc(l.lot_code)}</code> (${l.quantity}${esc(l.uom)})`).join(", ") +
           (rest > 0 ? ` <button data-expandlots="${esc(s.material_id)}" style="border:none;background:none;color:var(--blue);text-decoration:underline;cursor:pointer;padding:0;font:inherit">+${rest} lô khác</button>` : "");
         return `<tr data-qty="${s.on_hand}" data-uom="${esc(s.uom)}"><td><code class="k">${esc(s.material_code)}</code></td><td>${esc(s.material_name)}</td>
         <td class="muted">${esc(s.category || "")}</td>
         <td class="muted">${lotCell || "—"}</td>
-        <td>${s.on_hand}</td><td>${s.uom}</td></tr>`; }).join("") ||
+        <td>${s.on_hand}</td><td>${esc(s.uom)}</td></tr>`; }).join("") ||
         '<tr><td colspan=6 class="muted">Không có tồn kho tại ngày này.</td></tr>'}</tbody></table></div></div>`;
   } else if (sec === "the") {
     const mats = await GET("/materials");
@@ -6893,7 +6926,7 @@ VIEWS.warehouse_kc = async function () {
       <input class="searchbox" data-tbl="t_expiry" placeholder="Tìm theo mã/tên vật tư, mã lô..."/>
       <table id="t_expiry"><thead><tr><th>Vật tư</th><th>Lô</th><th>SL</th><th>Hạn</th><th>Còn (ngày)</th><th>Trạng thái</th><th>Vị trí</th></tr></thead>
       <tbody>${exp.map(e => `<tr><td>${e.material_code ? `<code class="k">${esc(e.material_code)}</code> ${esc(e.material_name || "")}` : "—"}</td>
-        <td><code class="k">${esc(e.lot_code)}</code></td><td>${e.quantity} ${e.uom}</td>
+        <td><code class="k">${esc(e.lot_code)}</code></td><td>${e.quantity} ${esc(e.uom)}</td>
         <td class="muted">${fmt(e.expiry)}</td><td>${e.days_left}</td><td>${badge(e.status)}</td><td class="muted">${esc(e.location || "")}</td></tr>`).join("") || '<tr><td colspan=7 class="muted">Không có lô có hạn dùng.</td></tr>'}</tbody></table></div>`;
   } else if (sec === "bc") {
     body = await bcReportSectionHtml("bc", "Kho công ty");
@@ -7114,7 +7147,7 @@ VIEWS.warehouse_kc = async function () {
           <td><code class="k">${lotCodeCellHtml(l)}</code></td>
           <td class="muted">${esc(matById[l.material_id] ? matById[l.material_id].code : l.material_id || "—")}</td>
           <td>${esc(matById[l.material_id] ? matById[l.material_id].name : "—")}</td>
-          <td>${l.quantity} ${l.uom}${siblingLocationsHtml(l)}</td>
+          <td>${l.quantity} ${esc(l.uom)}${siblingLocationsHtml(l)}</td>
           <td class="muted">${esc(l.kcs_lot_no || "—")}</td>
           <td class="muted">${esc(l.supplier_lot || "—")}</td>
           <td class="muted">${fmt(l.created_at)}</td>
@@ -7147,7 +7180,7 @@ VIEWS.warehouse_kc = async function () {
         <tbody>${unplacedVt.map(l => `<tr><td><input type="checkbox" data-vtu="${esc(l.lot_id)}"/></td>
           <td><code class="k">${lotCodeCellHtml(l)}</code></td>
           <td>${esc(matByIdVt[l.material_id] ? matByIdVt[l.material_id].name : "—")}</td>
-          <td>${l.quantity} ${l.uom}</td><td class="muted">${fmt(l.created_at)}</td></tr>`).join("") ||
+          <td>${l.quantity} ${esc(l.uom)}</td><td class="muted">${fmt(l.created_at)}</td></tr>`).join("") ||
           `<tr><td colspan=5 class="muted">Không có lô nào chưa gán vị trí.</td></tr>`}</tbody>
       </table></div>
       <button class="btn" id="vt_place_submit" style="margin-top:10px">Cất vào vị trí</button>
@@ -7176,7 +7209,7 @@ VIEWS.warehouse_kc = async function () {
     $("wc_table").innerHTML = `<table id="t_wc_card"><thead><tr><th>Thời gian</th><th>Loại</th><th>Lô</th><th>Nhập</th><th>Xuất</th><th>Tồn</th><th>Lý do</th></tr></thead>
       <tbody>${card.map(c => `<tr><td class="muted">${fmt(c.ts)}</td><td>${badge(c.type === "receipt" ? "available" : c.type === "issue" ? "on_hold" : "planned")}${c.type}</td>
         <td>${esc(c.lot_code || "")}</td><td style="color:var(--green)">${c.in || ""}</td><td style="color:var(--orange)">${c.out || ""}</td>
-        <td><b>${c.balance}</b> ${c.uom}</td><td class="muted">${esc(c.reason || "")}</td></tr>`).join("") || '<tr><td colspan=7 class="muted">Chưa có giao dịch.</td></tr>'}</tbody></table>`;
+        <td><b>${c.balance}</b> ${esc(c.uom)}</td><td class="muted">${esc(c.reason || "")}</td></tr>`).join("") || '<tr><td colspan=7 class="muted">Chưa có giao dịch.</td></tr>'}</tbody></table>`;
       if (!_pagerState.t_wc_card) _pagerState.t_wc_card = { page: 1, pageSize: 10, sortCol: 0, sortDir: -1 };
       wirePaginate("t_wc_card", 10);
     });
@@ -7228,7 +7261,7 @@ VIEWS.warehouse_kc = async function () {
         <tbody>${lotsAt.map(l => `<tr><td><input type="checkbox" data-vtm="${esc(l.lot_id)}"/></td>
           <td><code class="k">${lotCodeCellHtml(l)}</code></td>
           <td>${esc((WH_CACHE.vtMatById[l.material_id] || {}).name || "—")}</td>
-          <td>${l.quantity} ${l.uom}</td></tr>`).join("") ||
+          <td>${l.quantity} ${esc(l.uom)}</td></tr>`).join("") ||
           `<tr><td colspan=4 class="muted">Không có lô nào ở vị trí này.</td></tr>`}</tbody>
       </table></div>`;
       wirePaginate("t_vt_move", 10);
@@ -7605,7 +7638,7 @@ VIEWS.warehouse_px = async function () {
           <td class="muted">${esc(l.material_code)}</td>
           <td>${esc(l.material_name)}</td>
           <td class="muted">${l.created_at ? fmt(l.created_at) : "—"}</td>
-          <td>${l.quantity} ${l.uom}</td>
+          <td>${l.quantity} ${esc(l.uom)}</td>
           <td class="muted">${esc(l.location || "—")}</td></tr>`).join("") ||
           `<tr><td colspan=6 class="muted">Không có lô nào tại ngày này ở ${esc(pxLoc || "kho nào")}.</td></tr>`}</tbody>
       </table></div>
@@ -7673,7 +7706,7 @@ VIEWS.warehouse_px = async function () {
       .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
       .map(l => { const m = matById[l.material_id];
         const isFifo = l.material_id && !_fifoSeenMatPxDc.has(l.material_id); if (l.material_id) _fifoSeenMatPxDc.add(l.material_id);
-        return `<option value="${l.lot_id}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${l.uom})${isFifo ? " — FIFO, lô cũ nhất" : ""}</option>`; }).join("") ||
+        return `<option value="${l.lot_id}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${esc(l.uom)})${isFifo ? " — FIFO, lô cũ nhất" : ""}</option>`; }).join("") ||
       `<option value="">(không có lô nào ở kho phân xưởng)</option>`;
     const sortedPx = pxRequests.slice().sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
     const pxRows = sortedPx.map(r => {
@@ -7848,7 +7881,7 @@ VIEWS.warehouse_px = async function () {
     const workshopLotOpts = allLots.filter(l => l.quantity > 0 && /phân xưởng/i.test(l.location || ""))
       .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
       .map(l => { const m = matById[l.material_id];
-        return `<option value="${l.lot_id}" data-material="${esc(l.material_id || "")}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${l.uom}, nhập ${fmt(l.created_at)})${l.status === "on_hold" ? " — CHỜ DUYỆT QC" : ""}</option>`; }).join("") ||
+        return `<option value="${l.lot_id}" data-material="${esc(l.material_id || "")}">${lotCodePlain(l)}${m ? ` — ${esc(m.code)} ${esc(m.name)}` : ""} (${l.quantity}${esc(l.uom)}, nhập ${fmt(l.created_at)})${l.status === "on_hold" ? " — CHỜ DUYỆT QC" : ""}</option>`; }).join("") ||
       `<option value="">(không có lô nào ở kho phân xưởng)</option>`;
     WH_CACHE.matById = matById;
     WH_CACHE.tu_do_px = freeIssuesAll.filter(m => /phân xưởng/i.test(m.location_from || ""));
@@ -7907,7 +7940,7 @@ VIEWS.warehouse_px = async function () {
         <tbody>${unplacedVtPx.map(l => `<tr><td><input type="checkbox" data-vtpxu="${esc(l.lot_id)}"/></td>
           <td><code class="k">${lotCodeCellHtml(l)}</code></td>
           <td>${esc(matByIdVtPx[l.material_id] ? matByIdVtPx[l.material_id].name : "—")}</td>
-          <td>${l.quantity} ${l.uom}</td><td class="muted">${fmt(l.created_at)}</td></tr>`).join("") ||
+          <td>${l.quantity} ${esc(l.uom)}</td><td class="muted">${fmt(l.created_at)}</td></tr>`).join("") ||
           `<tr><td colspan=5 class="muted">Không có lô nào chưa gán vị trí.</td></tr>`}</tbody>
       </table></div>
       <button class="btn" id="vtpx_place_submit" style="margin-top:10px">Cất vào vị trí</button>
@@ -7952,7 +7985,7 @@ VIEWS.warehouse_px = async function () {
         <tbody>${lotsAt.map(l => `<tr><td><input type="checkbox" data-vtpxm="${esc(l.lot_id)}"/></td>
           <td><code class="k">${lotCodeCellHtml(l)}</code></td>
           <td>${esc((WH_CACHE.vtMatByIdPx[l.material_id] || {}).name || "—")}</td>
-          <td>${l.quantity} ${l.uom}</td></tr>`).join("") ||
+          <td>${l.quantity} ${esc(l.uom)}</td></tr>`).join("") ||
           `<tr><td colspan=4 class="muted">Không có lô nào ở vị trí này.</td></tr>`}</tbody>
       </table></div>`;
       wirePaginate("t_vtpx_move", 10);
@@ -8117,7 +8150,7 @@ async function renderLowStockSection() {
     label: `${r.material_code} — ${r.material_name}`,
     value: r.on_hand,
     color: r.on_hand < r.stock_min * 0.7 ? "#d03b3b" : "#fab219",
-    disp: `${r.on_hand.toLocaleString("vi-VN")}/${r.stock_min.toLocaleString("vi-VN")} ${r.uom}`,
+    disp: `${r.on_hand.toLocaleString("vi-VN")}/${r.stock_min.toLocaleString("vi-VN")} ${esc(r.uom)}`,
   }));
   const chartHtml = items.length
     ? CH.agingBars(items, { axisLabel: "Số lượng tồn (theo ĐVT từng vật tư)" })
@@ -11002,7 +11035,7 @@ VIEWS.maint = async function () {
     body = `<div class="panel"><h2>Danh mục phụ tùng</h2>
       <input class="searchbox" data-tbl="t_parts" placeholder="Tìm theo mã, tên..."/>
       <table id="t_parts"><thead><tr><th>Mã</th><th>Tên</th><th>Tồn</th><th>Tồn min</th><th>Cảnh báo</th></tr></thead>
-      <tbody>${parts.map(p => `<tr><td><code class="k">${esc(p.code)}</code></td><td>${esc(p.name)}</td><td>${p.stock} ${p.uom}</td>
+      <tbody>${parts.map(p => `<tr><td><code class="k">${esc(p.code)}</code></td><td>${esc(p.name)}</td><td>${p.stock} ${esc(p.uom)}</td>
         <td>${p.stock_min}</td><td>${p.below_min ? badge("overdue") + "Dưới mức min" : badge("ok") + "OK"}</td></tr>`).join("")}</tbody></table></div>`;
   }
   $("view-maint").innerHTML = subnav("maint", sections, sec) + body;
@@ -15452,6 +15485,23 @@ async function doLogout() {
 $("li_btn").onclick = doLogin;
 $("li_pass").onkeydown = (e) => { if (e.key === "Enter") doLogin(); };
 $("logout").onclick = doLogout;
+
+// Lấy nhãn nhà máy từ backend (MES_SITE_LABEL, xem config.py) thay vì hardcode "Đông Mai" —
+// 1 codebase chạy nhiều tiến trình, mỗi tiến trình 1 nhà máy (VD Hạ Long) chỉ cần đổi env, không
+// sửa code/HTML. Lỗi mạng thì giữ nguyên nhãn "Đông Mai" mặc định trong HTML, không chặn đăng nhập.
+(async () => {
+  try {
+    const res = await fetch("/api/health");
+    const data = await res.json();
+    if (data.app) document.title = data.app;
+    if (data.site_label) {
+      const loginSub = $("login_site_sub");
+      if (loginSub) loginSub.textContent = data.site_label + " — Hệ thống điều hành sản xuất · đăng nhập";
+      const navSub = $("nav_site_sub");
+      if (navSub) navSub.textContent = data.site_label;
+    }
+  } catch (e) { /* giữ nhãn mặc định trong HTML */ }
+})();
 
 // boot: khôi phục phiên nếu còn token
 (async () => {

@@ -19,6 +19,9 @@ class Settings(BaseSettings):
         env_prefix="MES_", env_file=_ENV_FILE, extra="ignore", case_sensitive=False
     )
 
+    # --- Nhà máy (đa nhà máy: mỗi tiến trình 1 nhà máy, cùng code, khác DATABASE_URL) ---
+    site_label: str = "Nhà Máy Đông Mai"   # MES_SITE_LABEL — hiển thị ở tiêu đề/đăng nhập/nav
+
     # --- Database ---
     database_url: str = ""        # MES_DATABASE_URL; rỗng → SQLite dev (tính bên dưới)
     # Tự tạo bảng bằng create_all. SQLite luôn tự tạo (dev/test); Postgres/SQL Server
@@ -66,7 +69,8 @@ class Settings(BaseSettings):
 settings = Settings()
 
 # ---- Hằng module-level (tương thích ngược) ----
-APP_NAME = "MES Bia Hạ Long - Nhà Máy Đông Mai"
+SITE_LABEL = settings.site_label
+APP_NAME = f"MES Bia Hạ Long - {SITE_LABEL}"
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
 DATABASE_URL = settings.database_url or f"sqlite:///{BASE_DIR / 'mes.db'}"
 

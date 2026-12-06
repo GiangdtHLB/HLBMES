@@ -65,6 +65,11 @@ def kcs_h(client):
     return _login(client, "kcs", "123456")
 
 
+@pytest.fixture(scope="module")
+def kcs_truongphong_h(client):
+    return _login(client, "kcs_truongphong", "123456")
+
+
 def _make_batch(client, admin_h, batch_code):
     rid = client.get("/api/recipes", headers=admin_h).json()[0]["recipe_id"]
     vers = client.get(f"/api/recipes/{rid}/versions", headers=admin_h).json()
@@ -145,6 +150,21 @@ def _release_row(client, headers, pack_lot_id, row_id, loc_id):
 
 def _row_id_for_spec(pack_lot, spec_id):
     return next(r["row_id"] for r in pack_lot["pack_allocations"] if r["spec_id"] == spec_id)
+
+
+def _make_group_with_param(client, admin_h, suffix):
+    p = client.post("/api/qc/parameters", headers=admin_h,
+                    json={"code": f"CT_{suffix}", "name": f"Chỉ tiêu {suffix}", "lsl": 1, "usl": 10})
+    assert p.status_code == 201, p.text
+    param_id = p.json()["param_id"]
+    g = client.post("/api/qc/groups", headers=admin_h,
+                    json={"code": f"GRP_{suffix}", "name": f"Nhóm {suffix}"})
+    assert g.status_code == 201, g.text
+    group_id = g.json()["group_id"]
+    it = client.post(f"/api/qc/groups/{group_id}/items", headers=admin_h,
+                     json={"param_id": param_id, "mandatory": True})
+    assert it.status_code == 201, it.text
+    return group_id, f"CT_{suffix}"
 
 
 def _build_pack_lot(client, admin_h, suffix, fp_id, ca1=10, ca2=0, ca3=0, v_drawn=900, approve=True):
@@ -599,3 +619,123 @@ def test_pack_lot_warns_then_allows_duplicate_lot_no_with_confirm(client, admin_
         "from_bbt": to_bbt, "qty": 500, "pack_lot_code": "PKG-PKWMS-DUPLOT3", "lot_no": dup_lot_no + "-B",
         "finished_product_id": fp_id, "line": "CL01"})
     assert ok.status_code == 201, ok.text
+
+
+def test_approve_pack_lot_with_fail_requires_kcs_truongphong(client, admin_h, kcs_h, kcs_truongphong_h):
+    """Lỗi #3 (ultrareview 2026-12): approve_pack_lot trước đây cho duyệt bất kể còn chỉ tiêu FAIL
+    hay không — rủi ro an toàn thực phẩm. Yêu cầu người dùng: lô CÓ chỉ tiêu FAIL chỉ Trưởng
+    phòng KCS (quyền quality.capa_approve_kcs) mới được duyệt; nhân viên KCS thường (chỉ có
+    quality.release) bị chặn 403."""
+    fp_id = _make_sku(client, admin_h, "APPRFAIL01")
+    pack_lot_id = _build_pack_lot(client, admin_h, "APPRFAIL01", fp_id, ca1=50, approve=False)
+
+    group_id, code = _make_group_with_param(client, admin_h, "APPRFAIL01")
+    link = client.post("/api/qc/stage-groups", headers=admin_h,
+                       json={"stage": "thanh_pham", "group_id": group_id, "mandatory": True})
+    assert link.status_code == 201, link.text
+    try:
+        rec = client.post("/api/brewing/qc-results", headers=admin_h,
+                          json={"stage": "thanh_pham", "scope_type": "batch_pack_lot", "scope_id": pack_lot_id,
+                                "parameter": code, "value": 99, "lower_limit": 1, "upper_limit": 10})
+        assert rec.status_code == 201, rec.text
+
+        forbidden = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_h)
+        assert forbidden.status_code == 403, forbidden.text
+
+        ok = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_truongphong_h)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["approved"] is True
+        assert ok.json()["qc_has_fail"] is True
+    finally:
+        client.delete(f"/api/qc/stage-groups/{link.json()['link_id']}", headers=admin_h)
+
+
+def test_approve_pack_lot_without_fail_allows_plain_kcs(client, admin_h, kcs_h):
+    """Lô KHÔNG có chỉ tiêu FAIL/deviation mở — nhân viên KCS thường (quality.release) vẫn duyệt
+    bình thường, không bị đòi thêm quyền Trưởng phòng KCS (mirror hành vi trước khi vá lỗi #3)."""
+    fp_id = _make_sku(client, admin_h, "APPROK01")
+    pack_lot_id = _build_pack_lot(client, admin_h, "APPROK01", fp_id, ca1=50, approve=False)
+
+    ok = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_h)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["approved"] is True
+    assert ok.json()["qc_has_fail"] is False
+
+
+def test_approve_filter_lot_blocked_when_category_scoped_param_missing(client, admin_h):
+    """Lỗi #8 (ultrareview 2026-12): approve_filter_lot quên truyền category=fl.category cho
+    stage_qc_status, khiến required_params_for_stage tự coi như category=None, LOẠI HẲN nhóm chỉ
+    tiêu gán riêng cho Loại sản phẩm (CATEGORY_SCOPED_STAGES gồm "loc") — KCS ký duyệt được dù
+    chưa khai đủ chỉ tiêu bắt buộc riêng cho category đó, rủi ro an toàn thực phẩm. Lô lọc gán
+    category="Bia lon", nhóm chỉ tiêu gán RIÊNG cho category="Bia lon" (không phải nhóm chung)
+    -> phải bị chặn khi chưa khai, phải qua được khi đã khai đủ."""
+    batch_id = _make_batch(client, admin_h, None)
+    _run_batch_to_completed(client, admin_h, batch_id)
+    tank = client.post("/api/batch-tanks", headers=admin_h,
+                       json={"batch_ids": [batch_id], "tank_code": "TANK-APPRCAT01"})
+    assert tank.status_code == 201, tank.text
+    to_bbt = _make_bbt_line(client, admin_h, "APPRCAT01")
+
+    group_id, code = _make_group_with_param(client, admin_h, "APPRCAT01")
+    link = client.post("/api/qc/stage-groups", headers=admin_h,
+                       json={"stage": "loc", "group_id": group_id, "mandatory": True, "category": "Bia lon"})
+    assert link.status_code == 201, link.text
+    try:
+        draw = client.post("/api/batch-filter-lots", headers=admin_h, json={
+            "filter_lot_code": "FLOT-APPRCAT01", "to_bbt": to_bbt,
+            "sources": [{"source_type": "tank", "source_tank_id": tank.json()["tank_id"]}],
+            "category": "Bia lon",
+        })
+        assert draw.status_code == 201, draw.text
+        filter_lot_id = draw.json()["filter_lot_id"]
+        src = client.get(f"/api/batch-filter-lots/{filter_lot_id}/sources", headers=admin_h).json()[0]
+        fin = _finish_source(client, admin_h, src, 900)
+        assert fin.status_code == 200, fin.text
+
+        blocked = client.post(f"/api/batch-filter-lots/{filter_lot_id}/approve", headers=admin_h)
+        assert blocked.status_code >= 400, blocked.text
+        assert code in blocked.json()["detail"], (
+            "Phải báo thiếu đúng chỉ tiêu gán riêng theo category — nếu qua được thì bug chưa "
+            f"sửa (category bị bỏ qua): {blocked.json()['detail']!r}")
+
+        rec = client.post("/api/brewing/qc-results", headers=admin_h,
+                          json={"stage": "loc", "scope_type": "batch_filter_lot", "scope_id": filter_lot_id,
+                                "parameter": code, "value": 5, "lower_limit": 1, "upper_limit": 10})
+        assert rec.status_code == 201, rec.text
+
+        ok = client.post(f"/api/batch-filter-lots/{filter_lot_id}/approve", headers=admin_h)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["qc_approved"] is True
+    finally:
+        client.delete(f"/api/qc/stage-groups/{link.json()['link_id']}", headers=admin_h)
+
+
+def test_approve_pack_lot_blocked_when_category_scoped_param_missing(client, admin_h):
+    """Lỗi #8 (ultrareview 2026-12) — mirror test trên cho stage "thanh_pham"/approve_pack_lot.
+    BatchPackLot không tự lưu category, phải kế thừa từ lô lọc nguồn (fl.category) — approve_
+    pack_lot quên truyền category= nên cũng bỏ qua nhóm chỉ tiêu gán riêng theo Loại sản phẩm."""
+    fp_id = _make_sku(client, admin_h, "APPRCATPK01")
+    pack_lot_id = _build_pack_lot(client, admin_h, "APPRCATPK01", fp_id, ca1=50, approve=False)
+
+    group_id, code = _make_group_with_param(client, admin_h, "APPRCATPK01")
+    link = client.post("/api/qc/stage-groups", headers=admin_h,
+                       json={"stage": "thanh_pham", "group_id": group_id, "mandatory": True,
+                            "category": "Bia lon"})
+    assert link.status_code == 201, link.text
+    try:
+        blocked = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=admin_h)
+        assert blocked.status_code >= 400, blocked.text
+        assert code in blocked.json()["detail"], (
+            "Phải báo thiếu đúng chỉ tiêu gán riêng theo category — nếu qua được thì bug chưa "
+            f"sửa (category bị bỏ qua): {blocked.json()['detail']!r}")
+
+        rec = client.post("/api/brewing/qc-results", headers=admin_h,
+                          json={"stage": "thanh_pham", "scope_type": "batch_pack_lot", "scope_id": pack_lot_id,
+                                "parameter": code, "value": 5, "lower_limit": 1, "upper_limit": 10})
+        assert rec.status_code == 201, rec.text
+
+        ok = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=admin_h)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["approved"] is True
+    finally:
+        client.delete(f"/api/qc/stage-groups/{link.json()['link_id']}", headers=admin_h)

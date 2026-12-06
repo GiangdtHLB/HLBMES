@@ -534,33 +534,39 @@ def filter_production_report(db: Session, days: int = 3650, date_from_str: str =
     if not base_items:
         return []
     all_batch_ids = {bid for it in base_items for bid in it["batch_link_ids"]}
-    batches_by_id = {b.batch_link_id: b for b in db.execute(
-        select(BatchFilterLotBatch).where(BatchFilterLotBatch.batch_link_id.in_(all_batch_ids))).scalars().all()}
+    # Rà soát 2026-12, lỗi #14 "ultrareview" (CEO đọc được): `days` mặc định 3650 (10 năm) nên
+    # các tập ID dưới đây (mẻ lọc/lô lọc/tank/sản phẩm/loại bia) tích luỹ TOÀN BỘ lịch sử, không
+    # giới hạn như các hàm khác cùng file — phải bọc execute_in_chunks (mirror warehouse.py) để
+    # tránh vỡ giới hạn 2.100 tham số bind/câu lệnh của SQL Server khi dữ liệu đã tích đủ lớn.
+    batches_by_id = {b.batch_link_id: b for b in execute_in_chunks(db, lambda chunk: select(
+        BatchFilterLotBatch).where(BatchFilterLotBatch.batch_link_id.in_(chunk)),
+        all_batch_ids, scalars=True)}
     filter_lot_ids = {b.filter_lot_id for b in batches_by_id.values()}
-    filter_lots_by_id = {fl.filter_lot_id: fl for fl in db.execute(
-        select(BatchFilterLot).where(BatchFilterLot.filter_lot_id.in_(filter_lot_ids))).scalars().all()}
-    sources = db.execute(select(BatchFilterLotSource).where(
-        BatchFilterLotSource.filter_lot_id.in_(filter_lot_ids))).scalars().all()
+    filter_lots_by_id = {fl.filter_lot_id: fl for fl in execute_in_chunks(db, lambda chunk: select(
+        BatchFilterLot).where(BatchFilterLot.filter_lot_id.in_(chunk)),
+        filter_lot_ids, scalars=True)}
+    sources = execute_in_chunks(db, lambda chunk: select(BatchFilterLotSource).where(
+        BatchFilterLotSource.filter_lot_id.in_(chunk)), filter_lot_ids, scalars=True)
     sources_by_lot: dict[str, list] = {}
     for s in sources:
         sources_by_lot.setdefault(s.filter_lot_id, []).append(s)
     tank_ids = {s.source_tank_id for s in sources if s.source_type == "tank" and s.source_tank_id}
-    tanks_by_id = {t.tank_id: t for t in db.execute(
-        select(BatchTank).where(BatchTank.tank_id.in_(tank_ids))).scalars().all()} if tank_ids else {}
+    tanks_by_id = {t.tank_id: t for t in execute_in_chunks(db, lambda chunk: select(
+        BatchTank).where(BatchTank.tank_id.in_(chunk)), tank_ids, scalars=True)} if tank_ids else {}
     # Dịch bia (Product) của tank nguồn — cũng dùng làm DỰ PHÒNG suy ra "Loại bia" khi bản thân
     # BatchFilterLot chưa gán beer_type_id (dữ liệu cũ/thiếu sót) — yêu cầu người dùng 2026-10-01:
     # "chưa thấy dịch bia nào".
     product_ids = {t.product_id for t in tanks_by_id.values() if t.product_id}
-    products_by_id = {p.product_id: p for p in db.execute(
-        select(Product).where(Product.product_id.in_(product_ids))).scalars().all()} if product_ids else {}
+    products_by_id = {p.product_id: p for p in execute_in_chunks(db, lambda chunk: select(
+        Product).where(Product.product_id.in_(chunk)), product_ids, scalars=True)} if product_ids else {}
     fallback_beer_type_ids = {p.beer_type_id for p in products_by_id.values() if p.beer_type_id}
     # explicit_beer_type_ids: beer_type_id gán THẲNG trên TỪNG BatchFilterLot của cả nhóm (không
     # chỉ 1 lô đại diện như `it["beer_type"]` của _batch_filter_lot_yield_items) — cần để hiện
     # ĐỦ khi 1 mẻ lọc Phối gộp nhiều lô lọc có Loại bia khác nhau (xem giải thích ở dưới).
     explicit_beer_type_ids = {fl.beer_type_id for fl in filter_lots_by_id.values() if fl.beer_type_id}
-    beer_types_by_id = {bt.beer_type_id: bt for bt in db.execute(
-        select(BeerType).where(BeerType.beer_type_id.in_(fallback_beer_type_ids | explicit_beer_type_ids)))
-        .scalars().all()} if (fallback_beer_type_ids or explicit_beer_type_ids) else {}
+    beer_type_ids = fallback_beer_type_ids | explicit_beer_type_ids
+    beer_types_by_id = {bt.beer_type_id: bt for bt in execute_in_chunks(db, lambda chunk: select(
+        BeerType).where(BeerType.beer_type_id.in_(chunk)), beer_type_ids, scalars=True)} if beer_type_ids else {}
 
     rows = []
     for it in base_items:

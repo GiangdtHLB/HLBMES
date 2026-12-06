@@ -830,3 +830,48 @@ def test_fulfill_request_line_multilot_skipping_older_lot_requires_reason(client
     assert row["lines"][0]["fifo_ok"] is False
     assert row["lines"][0]["reason"] == "Khách chỉ định đúng lô mới"
 
+
+def test_fulfill_request_line_multilot_atomic_when_later_lot_fails_midway(client, admin_h, thukho_h, vanhanh_h):
+    """Audit code review 2026-12 (lỗi #7 - "ultrareview" CEO đọc được): trước đây mỗi lô trong
+    `lots` tự `db.commit()` ngay trong vòng lặp (qua transfer()->_transfer_lot()), độc lập với
+    commit cuối cùng của `line.status`. Pre-check tổng (`real_avail`) chỉ so tổng số lượng YÊU
+    CẦU với tổng tồn THẬT của vật tư — không so riêng từng lô trong `lots` với tồn CỦA ĐÚNG lô
+    đó khi không khai "Ngày đề nghị nhận kho" (asof_cap chỉ bật khi có ts) — nên 1 request có thể
+    "qua" pre-check tổng nhưng vẫn yêu cầu 1 lô cụ thể chuyển NHIỀU HƠN tồn thật của chính lô đó,
+    chỉ bị `_transfer_lot` chặn khi ĐANG xử lý đúng lô đó trong vòng lặp.
+
+    Kịch bản: lô A còn 5kg, lô B còn 3kg (tổng thật 8kg, đúng bằng line.quantity). Xin lấy 2kg từ
+    A (hợp lệ, đúng lô cũ nhất) + 6kg từ B (kèm lý do "khác FIFO" để qua được bước kiểm FIFO ở
+    PRE-check — B chỉ còn 3kg thật -> chỉ bị `_transfer_lot` tự chặn khi ĐANG xử lý đúng lô B,
+    tức LƯỢT 2, SAU KHI lô A theo pattern cũ đã chuyển+commit xong — pre-check tổng/FIFO ở trên
+    không hề so `qty` của B với `lot_row.quantity` thật khi không khai "Ngày đề nghị nhận kho").
+    Xác nhận: toàn bộ request lỗi (không xuất lô nào thành công), lô A KHÔNG bị chuyển kho/trừ
+    tồn (trước đây sẽ bị chuyển 2kg dù cả request báo lỗi), dòng vẫn ở "pending"."""
+    mat_id = _create_material(client, admin_h, "MULTILOT-ATOMIC-MAT")
+    lot_a = _receive(client, thukho_h, "LOT-ATOMIC-A", mat_id, 5)
+    lot_b = _receive(client, thukho_h, "LOT-ATOMIC-B", mat_id, 3)
+
+    req = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                      json={"lines": [{"material_id": mat_id, "quantity": 8, "uom": "kg"}]}).json()
+    line_id = req["lines"][0]["line_id"]
+
+    blocked = client.post(f"/api/warehouse/requests/{req['request_id']}/lines/{line_id}/fulfill",
+                          headers=thukho_h,
+                          json={"lots": [{"lot_id": lot_a, "quantity": 2},
+                                        {"lot_id": lot_b, "quantity": 6,
+                                         "reason": "Khách chỉ định đúng lô B dù khác FIFO"}],
+                               "location_to": "Kho phân xưởng"})
+    assert blocked.status_code >= 400, blocked.text
+    assert "không hợp lệ" in blocked.json()["detail"], (
+        "Phải lỗi đúng ở bước _transfer_lot (quantity > tồn thật của lô B), không phải ở "
+        f"pre-check khác — detail thực tế: {blocked.json()['detail']!r}")
+
+    lots = {l["lot_id"]: l for l in client.get("/api/lots", headers=thukho_h).json()}
+    assert lots[lot_a]["quantity"] == 5, "Lô A bị chuyển dở dang dù cả request báo lỗi — không atomic."
+    assert lots[lot_a]["location"] != "Kho phân xưởng"
+    assert lots[lot_b]["quantity"] == 3
+
+    listed = client.get("/api/warehouse/requests", headers=thukho_h).json()
+    row = next(x for x in listed if x["request_id"] == req["request_id"])
+    assert row["lines"][0]["status"] == "pending"
+
