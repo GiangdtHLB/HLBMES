@@ -25,7 +25,15 @@ COPY frontend/ /app/frontend/
 # Chạy uvicorn; --app-dir backend để 'app.main:app' import được; frontend cạnh backend.
 WORKDIR /app
 EXPOSE 8077
+# `--max-time 3` BẮT BUỘC, đặt NHỎ HƠN `--timeout=4s` của HEALTHCHECK: Docker đánh dấu lượt
+# kiểm tra là quá hạn sau 4s nhưng KHÔNG chắc chắn giết được tiến trình curl đã sinh ra. Nếu curl
+# không tự thoát (app nhận kết nối nhưng không bao giờ trả lời), mỗi 30s lại dư ra 1 tiến trình
+# treo vĩnh viễn, tích dần cho tới khi container cạn PID — lúc đó không fork nổi gì, không mở nổi
+# cả thư viện ODBC, và sập hoàn toàn.
+# Sự cố thật 06/12/2026: HTTP ngừng phục vụ lúc 14:37 do tranh khoá CSDL (giao dịch `release`
+# dài), rồi healthcheck tích tụ **967 tiến trình curl** suốt ~18 tiếng → 502 Bad Gateway. Có
+# `--max-time` thì sự cố đó chỉ dừng ở mức "app chậm/unhealthy", KHÔNG thành chết 18 tiếng.
 HEALTHCHECK --interval=30s --timeout=4s --start-period=20s --retries=3 \
-  CMD curl -fsS http://localhost:8077/api/health || exit 1
+  CMD curl -fsS --max-time 3 http://localhost:8077/api/health || exit 1
 
 CMD ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "backend", "--host", "0.0.0.0", "--port", "8077"]
