@@ -2307,7 +2307,7 @@ def delete_pack_lot(db: Session, pack_lot_id: str, user: User, reason: str = Non
     db.commit()
 
 
-def approve_pack_lot(db: Session, pack_lot_id: str, user: User) -> dict:
+def approve_pack_lot(db: Session, pack_lot_id: str, user: User, reason: Optional[str] = None) -> dict:
     """KCS ký duyệt lô thành phẩm — yêu cầu đã khai đủ chỉ tiêu bắt buộc (stage "thanh_pham",
     scope_type "batch_pack_lot"). Đây là bước KCS RIÊNG (khai/khóa chỉ tiêu) — quyết định cho
     nhập kho thành phẩm hay không nằm ở release_pack_lot_to_wms bên dưới (mirror approve_bottle
@@ -2337,6 +2337,14 @@ def approve_pack_lot(db: Session, pack_lot_id: str, user: User) -> dict:
         Deviation.state != DeviationState.CLOSED.value)).scalar_one() > 0
     if status["has_fail"] or has_open_deviation:
         require_perm(user, "quality.capa_approve_kcs")
+        # Bắt buộc ghi rõ lý do khi duyệt lô còn FAIL/deviation mở — ký tắt không giải thích gì
+        # thì không truy được VÌ SAO Trưởng phòng KCS vẫn cho xuất xưởng (yêu cầu người dùng
+        # 2026-12-08, theo đúng lỗi Zalo báo). Lưu vào audit log (before/after/reason đã có sẵn
+        # cột riêng, mirror delete_pack_lot/delete_filter_lot) — KHÔNG thêm cột mới vào
+        # BatchPackLot, vì đây chỉ là 1 dòng giải trình tại thời điểm duyệt, không phải dữ liệu
+        # nghiệp vụ cần hiển thị/sửa lại sau này.
+        if not (reason or "").strip():
+            raise DomainError("Lô có chỉ tiêu FAIL hoặc còn Deviation mở — Trưởng phòng KCS phải nhập lý do duyệt.")
     # with_for_update(): khóa lô TP trước khi ghi approved — 2 lần bấm "Duyệt KCS" gần như đồng
     # thời đều có thể qua được check "p.approved" ở trên rồi cùng ghi audit (cùng lớp race đã
     # sửa cho split/update_qty, 2026-09-15).
@@ -2347,7 +2355,8 @@ def approve_pack_lot(db: Session, pack_lot_id: str, user: User) -> dict:
     p.approved = True
     p.approved_by = user.username
     p.approved_at = utcnow()
-    record_audit(db, entity_type="batch_pack_lot", entity_id=pack_lot_id, action="approve", actor=user)
+    record_audit(db, entity_type="batch_pack_lot", entity_id=pack_lot_id, action="approve", actor=user,
+                reason=reason)
     db.commit()
     return {"pack_lot_id": pack_lot_id, "approved": True, "qc_has_fail": status["has_fail"]}
 
