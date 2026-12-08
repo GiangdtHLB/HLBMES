@@ -30,8 +30,9 @@ from app.database import SessionLocal
 from app.errors import DomainError
 from app.models.batches import BatchExecution
 from app.models.brewing import BrewOrder
-from app.models.materials import GenealogyEdge
-from app.models.master import BeerType, Product
+from app.models.materials import GenealogyEdge, MaterialLot
+from app.models.materials_ext import BatchMaterialNotUsed
+from app.models.master import BeerType, Material, Product
 from app.models.recipes import Recipe, RecipeVersion
 from app.services import dispense
 
@@ -193,5 +194,203 @@ def test_order_rule_blocks_when_only_the_last_chunk_is_undispensed(db, shared_or
         db.delete(e)
     for b in earlier:
         db.delete(b)
+    db.delete(later)
+    db.commit()
+
+
+@pytest.fixture(scope="module")
+def two_test_materials(db):
+    """2 vật tư thật (Material + 1 lô mỗi loại) dùng riêng cho các test soát THEO TỪNG VẬT TƯ
+    (material_code=...) của _assert_dispense_order — khác hẳn bộ test chunking ở trên (chỉ cần
+    material_id ngẫu nhiên, không cần Material/MaterialLot thật vì không soát theo mã)."""
+    target = Material(material_id=new_id(), code="MAT-ORDER-TARGET", name="Vat tu dich test", uom="kg")
+    other = Material(material_id=new_id(), code="MAT-ORDER-OTHER", name="Vat tu khac test", uom="kg")
+    db.add_all([target, other])
+    db.flush()
+    lot_target = MaterialLot(lot_id=new_id(), lot_code="LOT-ORDER-TARGET", lot_year=2026,
+                             material_id=target.material_id, quantity=100.0, uom="kg")
+    lot_other = MaterialLot(lot_id=new_id(), lot_code="LOT-ORDER-OTHER", lot_year=2026,
+                            material_id=other.material_id, quantity=100.0, uom="kg")
+    db.add_all([lot_target, lot_other])
+    db.commit()
+    return target.code, lot_target.lot_id, other.code, lot_other.lot_id
+
+
+def test_material_scoped_order_rule_blocks_on_earlier_batch_that_dispensed_a_different_material(
+        db, shared_order_recipe_product, two_test_materials):
+    """Mirror đúng sự cố thực tế (mẻ 3036-3039/CaCl2, 2026-12): mẻ trước ĐÃ cấp 1 vật tư KHÁC
+    (qua lượt kiểm tra CŨ, không soát theo mã) nhưng CHƯA hề cấp vật tư đang xét — truyền
+    material_code vào _assert_dispense_order (dùng bởi adjust_actual nhánh tăng) phải vẫn CHẶN,
+    khác với hành vi cũ (gọi không có material_code) đã được 3 test phía trên xác nhận là CHO
+    QUA trong đúng tình huống này."""
+    order_id, version_id, product_id = shared_order_recipe_product
+    target_code, _lot_target, other_code, lot_other = two_test_materials
+    base = utcnow() - timedelta(days=4)
+
+    earlier = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-EARLIER-1", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="completed",
+        planned_qty=100.0, uom="L", start_at=base,
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0},
+                                       {"material_code": other_code, "qty": 1.0}]})
+    db.add(earlier)
+    db.flush()
+    # Mẻ trước CHỈ cấp vật tư KHÁC (other_code) — chưa hề đụng tới target_code.
+    db.add(GenealogyEdge(edge_id=new_id(), from_type="lot", from_id=lot_other, to_type="batch",
+                         to_id=earlier.batch_id, relation=GenealogyRelation.CONSUME.value,
+                         quantity=1.0, event_time=base))
+    db.commit()
+
+    later = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-LATER-1", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="running",
+        planned_qty=100.0, uom="L", start_at=base + timedelta(hours=1),
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0}]})
+    db.add(later)
+    db.commit()
+
+    # Hành vi CŨ (không truyền material_code): cho qua, vì mẻ trước "đã cấp gì đó rồi".
+    dispense._assert_dispense_order(db, later)
+    # Hành vi MỚI (soát theo đúng target_code): phải chặn.
+    with pytest.raises(DomainError, match="ORDER-SCOPED-EARLIER-1"):
+        dispense._assert_dispense_order(db, later, target_code)
+
+    db.query(GenealogyEdge).filter(GenealogyEdge.to_id == earlier.batch_id).delete()
+    db.delete(earlier)
+    db.delete(later)
+    db.commit()
+
+
+def test_material_scoped_order_rule_allows_when_earlier_batch_dispensed_exact_material(
+        db, shared_order_recipe_product, two_test_materials):
+    """Mẻ trước ĐÃ cấp đúng vật tư đang xét (target_code) — phải CHO QUA dù soát theo mã."""
+    order_id, version_id, product_id = shared_order_recipe_product
+    target_code, lot_target, _other_code, _lot_other = two_test_materials
+    base = utcnow() - timedelta(days=5)
+
+    earlier = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-EARLIER-2", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="completed",
+        planned_qty=100.0, uom="L", start_at=base,
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0}]})
+    db.add(earlier)
+    db.flush()
+    db.add(GenealogyEdge(edge_id=new_id(), from_type="lot", from_id=lot_target, to_type="batch",
+                         to_id=earlier.batch_id, relation=GenealogyRelation.CONSUME.value,
+                         quantity=1.0, event_time=base))
+    db.commit()
+
+    later = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-LATER-2", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="running",
+        planned_qty=100.0, uom="L", start_at=base + timedelta(hours=1),
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0}]})
+    db.add(later)
+    db.commit()
+
+    dispense._assert_dispense_order(db, later, target_code)   # khong raise => dung
+
+    db.query(GenealogyEdge).filter(GenealogyEdge.to_id == earlier.batch_id).delete()
+    db.delete(earlier)
+    db.delete(later)
+    db.commit()
+
+
+def test_material_scoped_order_rule_ignores_earlier_batch_that_does_not_need_the_material(
+        db, shared_order_recipe_product, two_test_materials):
+    """Mẻ trước KHÔNG hề dùng vật tư đang xét trong công thức của nó (recipe khác) — không được
+    tính là "mẻ trước chặn", dù nó chưa cấp gì cho vật tư này (vì vốn không cần)."""
+    order_id, version_id, product_id = shared_order_recipe_product
+    target_code, _lot_target, other_code, _lot_other = two_test_materials
+    base = utcnow() - timedelta(days=6)
+
+    earlier = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-EARLIER-3", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="completed",
+        planned_qty=100.0, uom="L", start_at=base,
+        recipe_snapshot={"materials": [{"material_code": other_code, "qty": 1.0}]})
+    db.add(earlier)
+    db.commit()
+
+    later = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-LATER-3", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="running",
+        planned_qty=100.0, uom="L", start_at=base + timedelta(hours=1),
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0}]})
+    db.add(later)
+    db.commit()
+
+    dispense._assert_dispense_order(db, later, target_code)   # khong raise => dung
+
+    db.delete(earlier)
+    db.delete(later)
+    db.commit()
+
+
+def test_material_scoped_order_rule_allows_when_earlier_batch_confirmed_not_used(
+        db, shared_order_recipe_product, two_test_materials):
+    """Me 1 can CaCl2 (dinh muc > 0) nhung da bam "Xac nhan khong su dung" (BatchMaterialNotUsed)
+    thay vi cap that — PHAI duoc coi la da qua luot (chu y khong dung, khac han "chua dung"
+    mo ho) — nguoi dung xac nhan 2026-12-07 day la cach hop ly de xu ly truong hop nay."""
+    order_id, version_id, product_id = shared_order_recipe_product
+    target_code, _lot_target, _other_code, _lot_other = two_test_materials
+    base = utcnow() - timedelta(days=8)
+
+    earlier = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-EARLIER-5", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="completed",
+        planned_qty=100.0, uom="L", start_at=base,
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 2.0}]})
+    db.add(earlier)
+    db.flush()
+    db.add(BatchMaterialNotUsed(id=new_id(), batch_id=earlier.batch_id, material_code=target_code,
+                                confirmed_by="tester"))
+    db.commit()
+
+    later = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-LATER-5", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="running",
+        planned_qty=100.0, uom="L", start_at=base + timedelta(hours=1),
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0}]})
+    db.add(later)
+    db.commit()
+
+    dispense._assert_dispense_order(db, later, target_code)   # khong raise => dung
+
+    db.query(BatchMaterialNotUsed).filter(BatchMaterialNotUsed.batch_id == earlier.batch_id).delete()
+    db.delete(earlier)
+    db.delete(later)
+    db.commit()
+
+
+def test_material_scoped_order_rule_ignores_earlier_batch_whose_norm_for_material_is_zero(
+        db, shared_order_recipe_product, two_test_materials):
+    """Cau hoi nguoi dung 2026-12-07: me 1 can CaCl2 = 0kg, me 2 cung 0kg, nhap me 2 co bi bao
+    "me 1 chua nhap" khong? KHONG duoc, vi me 1 khong co gi de cap (dinh muc = 0), neu tinh la
+    "can" thi me 1 se mai mai "chua cap du" (khong co gi de cap), chan vinh vien moi me sau."""
+    order_id, version_id, product_id = shared_order_recipe_product
+    target_code, _lot_target, _other_code, _lot_other = two_test_materials
+    base = utcnow() - timedelta(days=7)
+
+    earlier = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-EARLIER-4", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="completed",
+        planned_qty=100.0, uom="L", start_at=base,
+        # Dinh muc 0kg — co khai dong BOM nhung khong can dung gi.
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 0}]})
+    db.add(earlier)
+    db.commit()
+
+    later = BatchExecution(
+        batch_id=new_id(), batch_code="ORDER-SCOPED-LATER-4", batch_year=2026,
+        order_id=order_id, recipe_version_id=version_id, product_id=product_id, state="running",
+        planned_qty=100.0, uom="L", start_at=base + timedelta(hours=1),
+        recipe_snapshot={"materials": [{"material_code": target_code, "qty": 1.0}]})
+    db.add(later)
+    db.commit()
+
+    dispense._assert_dispense_order(db, later, target_code)   # khong raise => dung
+
+    db.delete(earlier)
     db.delete(later)
     db.commit()

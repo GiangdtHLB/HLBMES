@@ -84,7 +84,7 @@ def _lot_touched_since_consume(db: Session, lot_id: str, since_time, exclude_bat
 _ORDER_RULE_EXTENDED_STATES_SINCE = datetime(2026, 9, 15, 17, 0, 0, tzinfo=timezone.utc)  # 2026-09-16 00:00 giờ VN
 
 
-def _assert_dispensable(db: Session, batch: BatchExecution) -> None:
+def _assert_dispensable(db: Session, batch: BatchExecution, material_code: str = None) -> None:
     """2 điều kiện bắt buộc trước khi cấp liệu (áp dụng cho MỌI cách cấp — Cấp 1 vật tư/Áp dụng
     gợi ý/Backflush/tăng Thực tế qua adjust_actual; KHÔNG áp dụng cho nhánh HOÀN LẠI của
     adjust_actual — hoàn lại không "lấy" thêm tồn nên không cần xếp hàng) — yêu cầu người dùng
@@ -105,7 +105,7 @@ def _assert_dispensable(db: Session, batch: BatchExecution) -> None:
        cứng vĩnh viễn mọi mẻ cấp liệu về sau. cancelled KHÔNG bao giờ tính (mẻ coi như chưa từng
        xảy ra)."""
     _assert_has_start_at(batch)
-    _assert_dispense_order(db, batch)
+    _assert_dispense_order(db, batch, material_code)
 
 
 def _assert_has_start_at(batch: BatchExecution) -> None:
@@ -117,12 +117,62 @@ def _assert_has_start_at(batch: BatchExecution) -> None:
                           "Vào Mẻ sản xuất nhập thời điểm bắt đầu trước.")
 
 
-def _assert_dispense_order(db: Session, batch: BatchExecution) -> None:
+def _batch_requires_any_code(batch: BatchExecution, codes: set[str], alt_groups: dict) -> bool:
+    """`batch` có dòng BOM nào (trực tiếp, hoặc qua Nhóm vật tư thay thế) khớp 1 trong `codes`
+    VÀ định mức dòng đó > 0 không — dùng để lọc "mẻ trước" xuống còn đúng những mẻ THỰC SỰ cần
+    vật tư đang xét trong _assert_dispense_order(material_code=...), tránh 2 kiểu chặn oan:
+    (1) mẻ trước không hề có dòng BOM nào khớp (recipe khác hẳn), (2) mẻ trước CÓ khai dòng BOM
+    nhưng định mức = 0 Kg (VD công thức khai CaCl2 nhưng mẻ này không cần dùng tới) — nếu không
+    loại trừ (2), mẻ đó sẽ KHÔNG BAO GIỜ "cấp đủ" (không có gì để cấp) nên mãi mãi nằm trong danh
+    sách "chưa cấp", chặn vĩnh viễn mọi mẻ sau (phát hiện qua câu hỏi người dùng 2026-12-07: "mẻ
+    1 cần 0kg, mẻ 2 cũng 0kg, nhập mẻ 2 có báo mẻ 1 chưa nhập không?" — PHẢI không, vì mẻ 1 không
+    có gì để "nhập"). Cố ý THIÊN VỀ AN TOÀN ở phần còn lại (coi là "cần" nếu dòng BOM khai theo
+    cả Nhóm vật tư thay thế, không lọc tiếp theo lựa chọn thực tế của Lệnh nấu — mirror
+    _expand_materials nhưng bỏ bước brew_order_id để khỏi truy vấn thêm cho mỗi mẻ trước, hot
+    path) — thà chặn hơi rộng còn hơn bỏ sót, NGOẠI TRỪ định mức 0 (rõ ràng không có gì để chặn)."""
+    for m in (batch.recipe_snapshot or {}).get("materials") or []:
+        code = m.get("material_code")
+        if code:
+            if code in codes and (m.get("qty", 0) or 0) > 0:
+                return True
+            continue
+        group_code = m.get("alt_group_code")
+        if not group_code:
+            continue
+        member_qty = m.get("member_qty")
+        if member_qty:
+            # Mỗi thành viên có định mức RIÊNG (xem _expand_materials) — chỉ tính "cần" nếu ĐÚNG
+            # thành viên khớp codes có qty > 0, không dùng qty tổng ở dòng cha.
+            if any(mq.get("material_code") in codes and (mq.get("qty", 0) or 0) > 0
+                  for mq in member_qty):
+                return True
+        else:
+            # Dòng khai theo cả nhóm, 1 định mức DÙNG CHUNG ở cấp cha (xem _expand_materials).
+            if (m.get("qty", 0) or 0) <= 0:
+                continue
+            _, members = alt_groups.get(group_code, (group_code, set()))
+            if (members or {group_code}) & codes:
+                return True
+    return False
+
+
+def _assert_dispense_order(db: Session, batch: BatchExecution, material_code: str = None) -> None:
     """Điều kiện (2) — xem _assert_dispensable: CHỈ áp dụng cho các hành động THẬT SỰ lấy tồn
     (dispense/backflush/adjust_actual tăng), KHÔNG áp dụng cho xem gợi ý/tra lô khả dụng
     (suggest_dispense/lots_for_material) — xem KHÔNG trừ tồn, không "chen ngang" lấy mất phần của
     mẻ trước, nên không cần xếp hàng (yêu cầu người dùng 2026-10-08: "cho phép xem gợi ý, chỉ
-    không cho phép cấp liệu")."""
+    không cho phép cấp liệu").
+
+    `material_code` (tuỳ chọn): nếu truyền vào, soát CHẶT theo ĐÚNG vật tư này (và Nhóm vật tư
+    thay thế của nó, xem bom.match_codes_for_material) — "mẻ trước" chỉ tính là chặn nếu nó THẬT
+    SỰ cần vật tư này VÀ chưa cấp ĐÚNG vật tư này (không chỉ "đã cấp 1 thứ gì đó"). Hiện CHỈ dùng
+    cho adjust_actual (nhánh TĂNG) — sự cố thực tế 2026-12: mẻ 3036-3039 (chạy TRƯỚC mẻ 3040) đã
+    "qua lượt" kiểm tra cũ nhờ cấp vật tư KHÁC đúng giờ, nhưng dòng CaCl2 cụ thể của 4 mẻ đó lại
+    được nhập bù VÀO HỆ THỐNG sau mẻ 3040 — kiểm tra cũ (theo lô, không theo từng vật tư) không
+    bắt được. KHÔNG áp dụng cho dispense()/backflush() (giữ `material_code=None` → hành vi CŨ,
+    theo cả phiếu/cả mẻ) vì 1 phiếu "Cấp liệu" có thể gồm nhiều vật tư cùng lúc, cần sửa rộng hơn
+    và rủi ro cao hơn — yêu cầu người dùng 2026-12-07: chỉ siết "Sửa Thực tế" trước, 2 chỗ kia để
+    sau."""
     always_states = [BatchState.RUNNING.value, BatchState.HELD.value]
     extended_states = [BatchState.PLANNED.value, BatchState.READY.value,
                        BatchState.COMPLETED.value, BatchState.CLOSED.value]
@@ -136,6 +186,15 @@ def _assert_dispense_order(db: Session, batch: BatchExecution) -> None:
     ).order_by(BatchExecution.start_at.asc())).scalars().all()
     if not earlier:
         return
+
+    match_codes = None
+    if material_code is not None:
+        match_codes = bom.match_codes_for_material(db, batch, material_code)
+        alt_groups = bom.alt_group_cache(db)
+        earlier = [b for b in earlier if _batch_requires_any_code(b, match_codes, alt_groups)]
+        if not earlier:
+            return
+
     earlier_ids = [b.batch_id for b in earlier]
     # "Đã cấp liệu lần nào" phải tính CẢ 2 đường — qua Dispense/DispenseLine (Cấp 1 vật tư/Áp
     # dụng gợi ý/Backflush) VÀ qua GenealogyEdge consume trực tiếp (API "Tiêu thụ lô", KHÔNG tạo
@@ -150,20 +209,39 @@ def _assert_dispense_order(db: Session, batch: BatchExecution) -> None:
     # §2(H)). Chỉ dùng để dựng tập hợp (set) thành viên — KHÔNG phụ thuộc thứ tự trả về của SQL,
     # nên chia mẻ an toàn, không ảnh hưởng tới `earlier` (đã ORDER BY start_at ASC ở câu query
     # riêng phía trên, không đổi).
-    dispensed_via_line = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
-        Dispense.batch_id).join(DispenseLine, DispenseLine.dispense_id == Dispense.dispense_id)
-        .where(Dispense.batch_id.in_(chunk)).distinct(), earlier_ids)}
-    dispensed_via_consume = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
-        GenealogyEdge.to_id).where(
-            GenealogyEdge.to_type == "batch", GenealogyEdge.to_id.in_(chunk),
-            GenealogyEdge.relation == GenealogyRelation.CONSUME.value).distinct(), earlier_ids)}
-    dispensed_ids = dispensed_via_line | dispensed_via_consume
+    if match_codes is None:
+        dispensed_via_line = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
+            Dispense.batch_id).join(DispenseLine, DispenseLine.dispense_id == Dispense.dispense_id)
+            .where(Dispense.batch_id.in_(chunk)).distinct(), earlier_ids)}
+        dispensed_via_consume = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
+            GenealogyEdge.to_id).where(
+                GenealogyEdge.to_type == "batch", GenealogyEdge.to_id.in_(chunk),
+                GenealogyEdge.relation == GenealogyRelation.CONSUME.value).distinct(), earlier_ids)}
+        dispensed_ids = dispensed_via_line | dispensed_via_consume
+    else:
+        dispensed_via_line = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
+            Dispense.batch_id).join(DispenseLine, DispenseLine.dispense_id == Dispense.dispense_id)
+            .where(Dispense.batch_id.in_(chunk),
+                  DispenseLine.material_code.in_(match_codes)).distinct(), earlier_ids)}
+        dispensed_via_consume = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
+            GenealogyEdge.to_id).join(MaterialLot, MaterialLot.lot_id == GenealogyEdge.from_id)
+            .join(Material, Material.material_id == MaterialLot.material_id).where(
+                GenealogyEdge.to_type == "batch", GenealogyEdge.to_id.in_(chunk),
+                GenealogyEdge.from_type == "lot",
+                GenealogyEdge.relation == GenealogyRelation.CONSUME.value,
+                Material.code.in_(match_codes)).distinct(), earlier_ids)}
+        not_used_ids = {bid for (bid,) in execute_in_chunks(db, lambda chunk: select(
+            BatchMaterialNotUsed.batch_id).where(
+                BatchMaterialNotUsed.batch_id.in_(chunk),
+                BatchMaterialNotUsed.material_code.in_(match_codes)).distinct(), earlier_ids)}
+        dispensed_ids = dispensed_via_line | dispensed_via_consume | not_used_ids
     pending = [b for b in earlier if b.batch_id not in dispensed_ids]
     if pending:
         codes = ", ".join(b.batch_code for b in pending[:5])
         more = f" (+{len(pending) - 5} mẻ khác)" if len(pending) > 5 else ""
-        raise DomainError(f"Mẻ {codes}{more} bắt đầu nấu trước mẻ này và chưa cấp liệu lần nào — "
-                          "cấp liệu cho (các) mẻ đó trước.")
+        what = f"cấp {material_code}" if material_code is not None else "cấp liệu"
+        raise DomainError(f"Mẻ {codes}{more} bắt đầu nấu trước mẻ này và chưa {what} lần nào — "
+                          f"{what} cho (các) mẻ đó trước.")
 
 
 # Sentinel "hết hạn xa vô cực" cho lô không khai expiry — đẩy xuống CUỐI hàng đợi FEFO, không
@@ -741,8 +819,10 @@ def adjust_actual(db: Session, batch_id: str, material_code: str, new_actual: fl
     all_lines = []
     if delta > 0:
         # Chỉ nhánh TĂNG (lấy thêm tồn) mới cần qua _assert_dispensable — nhánh GIẢM (hoàn lại)
-        # bên dưới không "lấy" thêm tồn nên không cần xếp hàng theo thứ tự mẻ.
-        _assert_dispensable(db, batch)
+        # bên dưới không "lấy" thêm tồn nên không cần xếp hàng theo thứ tự mẻ. Truyền đúng
+        # material_code (khác dispense()/backflush() ở trên) để soát CHẶT theo riêng vật tư này
+        # — xem _assert_dispense_order.
+        _assert_dispensable(db, batch, material_code)
         plan, fifo_ok = _plan_consume(db, material_code, delta, as_of=batch.start_at)
         rows = _execute_plan(db, batch, material_code, plan, user, allow_over=True,
                              fifo_ok=fifo_ok, reason=reason)
