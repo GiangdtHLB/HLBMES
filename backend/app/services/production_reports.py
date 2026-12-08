@@ -138,14 +138,24 @@ def pack_output_by_category(db: Session, year: int, month: int, group_by: str = 
                 if fp and fp.pack_size and fp.unit_volume_l:
                     c["case_count"] += (p.qty or 0.0) / (fp.pack_size * fp.unit_volume_l)
         else:
-            cat = (fl.category if fl else None) or _CATEGORY_LABEL_FALLBACK
-            c = by_key.setdefault(cat, {"category": cat, "output_l": 0.0, "case_count": 0.0,
-                                        "input_hl": 0.0, "filter_batch_count": 0})
-            c["input_hl"] += fl_input_hl
-            c["filter_batch_count"] += 1
+            # 1 lô lọc có thể tách ra NHIỀU SKU khác Loại sản phẩm (cùng 1 dịch bia, vừa đóng
+            # lon vừa đóng chai) — không thể gán cả lô vào 1 category chung (fl.category, khai
+            # lúc tạo Lệnh lọc) như trước (bug thực tế 2026-12: "theo SKU" thấy đúng Bia chai,
+            # "theo Loại sản phẩm" lại không thấy, vì cả lô bị dồn hết vào category của lô lọc).
+            # Phải lấy category CỦA TỪNG SKU con (FinishedProduct.category) và phân bổ input_hl
+            # theo tỷ trọng output — mirror y hệt nhánh group_by="sku" ở trên, chỉ đổi khóa gộp
+            # nhóm từ finished_product_id sang category của SKU đó.
+            fallback_cat = (fl.category if fl else None) or _CATEGORY_LABEL_FALLBACK
+            total_output_fl = sum(p.qty or 0.0 for p in lots)
             for p in lots:
-                c["output_l"] += p.qty or 0.0
                 fp = fp_by_id.get(p.finished_product_id)
+                cat = (fp.category if fp and fp.category else None) or fallback_cat
+                c = by_key.setdefault(cat, {"category": cat, "output_l": 0.0, "case_count": 0.0,
+                                            "input_hl": 0.0, "filter_lot_ids": set()})
+                share = (p.qty or 0.0) / total_output_fl if total_output_fl > 1e-9 else 0.0
+                c["input_hl"] += fl_input_hl * share
+                c["filter_lot_ids"].add(fid)
+                c["output_l"] += p.qty or 0.0
                 if fp and fp.pack_size and fp.unit_volume_l:
                     c["case_count"] += (p.qty or 0.0) / (fp.pack_size * fp.unit_volume_l)
 
@@ -167,7 +177,7 @@ def pack_output_by_category(db: Session, year: int, month: int, group_by: str = 
             c = by_key[cat]
             input_l = c["input_hl"] * L_PER_HL
             items.append({
-                "category": cat, "filter_batch_count": c["filter_batch_count"],
+                "category": cat, "filter_batch_count": len(c["filter_lot_ids"]),
                 "input_hl": round(c["input_hl"], 2), "output_l": round(c["output_l"], 1),
                 "case_count": round(c["case_count"]) if c["case_count"] else None,
                 "yield_pct": round(c["output_l"] / input_l * 100, 2) if input_l > 1e-6 else None,
