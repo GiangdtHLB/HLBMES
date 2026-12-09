@@ -642,7 +642,15 @@ def test_approve_pack_lot_with_fail_requires_kcs_truongphong(client, admin_h, kc
         forbidden = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_h)
         assert forbidden.status_code == 403, forbidden.text
 
-        ok = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_truongphong_h)
+        # Còn FAIL -> bắt buộc có lý do, kể cả Trưởng phòng KCS (yêu cầu người dùng 2026-12-08:
+        # "cần phải trưởng phòng KCS duyệt, thì bổ sung thêm lý do bắt buộc").
+        no_reason = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_truongphong_h,
+                                json={})
+        assert no_reason.status_code in (400, 409), no_reason.text
+        assert "lý do duyệt" in no_reason.json()["detail"]
+
+        ok = client.post(f"/api/batch-pack-lots/{pack_lot_id}/approve", headers=kcs_truongphong_h,
+                         json={"reason": "Đã đánh giá rủi ro, cho phép xuất xưởng có kiểm soát"})
         assert ok.status_code == 200, ok.text
         assert ok.json()["approved"] is True
         assert ok.json()["qc_has_fail"] is True

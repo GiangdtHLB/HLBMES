@@ -2300,6 +2300,10 @@ class BatchPackLotQtyIn(BaseModel):
     qty: float = Field(gt=0)   # Số lượng cấp chiết, đơn vị LÍT
 
 
+class BatchPackLotApproveIn(BaseModel):
+    reason: Optional[str] = None   # bắt buộc nếu còn chỉ tiêu FAIL/Deviation mở — xem approve_pack_lot
+
+
 class BatchPackLotOut(ORMModel):
     pack_lot_id: str
     pack_lot_code: str

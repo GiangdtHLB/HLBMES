@@ -248,6 +248,48 @@ def test_pack_output_by_category_group_by_sku_allocates_input_proportionally(cli
     assert round(row_a["input_hl"] + row_b["input_hl"], 2) == 20.0
 
 
+def test_pack_output_by_category_splits_by_each_sku_own_category(client, admin_h):
+    """Bug thực tế 2026-12: 1 lô lọc tách ra 2 SKU khác Loại sản phẩm (vừa đóng lon vừa đóng
+    chai) — "theo SKU" đã tách đúng Bia chai, nhưng "theo Loại sản phẩm" gộp CẢ LÔ vào 1 category
+    chung (fl.category, khai lúc tạo Lệnh lọc), làm Bia chai biến mất khỏi báo cáo. Phải lấy
+    category CỦA TỪNG SKU con (FinishedProduct.category), không phải của lô lọc."""
+    fp_lon = client.post("/api/finished-products", headers=admin_h,
+                         json={"code": "RPTCATSPLIT-LON", "name": "SKU lon test split", "uom": "L",
+                               "unit_type": "vi", "pack_size": 24, "unit_volume_l": 0.33,
+                               "category": "Bia lon test catsplit"})
+    assert fp_lon.status_code == 201, fp_lon.text
+    fp_lon_id = fp_lon.json()["finished_product_id"]
+    fp_chai = client.post("/api/finished-products", headers=admin_h,
+                          json={"code": "RPTCATSPLIT-CHAI", "name": "SKU chai test split", "uom": "L",
+                                "unit_type": "vi", "pack_size": 20, "unit_volume_l": 0.33,
+                                "category": "Bia chai test catsplit"})
+    assert fp_chai.status_code == 201, fp_chai.text
+    fp_chai_id = fp_chai.json()["finished_product_id"]
+
+    # Lô lọc khai category="Bia lon test catsplit" lúc tạo Lệnh lọc (giống thực tế: chọn tạm 1
+    # category khi lập lệnh), nhưng tách ra 2 SKU — A (lon)=1500l (75%), B (chai)=500l (25%).
+    built = _build_batch_to_pack(client, admin_h, "RPTCATSPLIT01", "2031-06-11T08:00:00+00:00",
+                                 dich_nha_hl=20, pack_qty=1500, finished_product_id=fp_lon_id,
+                                 pack_date_iso="2031-06-22T10:00:00+00:00",
+                                 category="Bia lon test catsplit")
+    pack2 = client.post(f"/api/batch-filter-lots/{built['filter_lot_id']}/pack-lots", headers=admin_h,
+                        json={"qty": 500, "pack_lot_code": "PKG-RPTCATSPLIT01-B",
+                             "lot_no": "LOT-RPTCATSPLIT01-B", "finished_product_id": fp_chai_id,
+                             "pack_date": "2031-06-22T11:00:00+00:00"})
+    assert pack2.status_code == 201, pack2.text
+
+    rpt = client.get("/api/reports/pack-output-by-category", headers=admin_h,
+                     params={"year": 2031, "month": 6}).json()
+    row_lon = next(i for i in rpt["items"] if i["category"] == "Bia lon test catsplit")
+    row_chai = next(i for i in rpt["items"] if i["category"] == "Bia chai test catsplit")
+    assert row_chai["output_l"] == 500
+    assert row_lon["input_hl"] == 15.0   # 20 hl * 75%
+    assert row_chai["input_hl"] == 5.0   # 20 hl * 25%
+    assert row_lon["yield_pct"] == 100.0
+    assert row_chai["yield_pct"] == 100.0
+    assert round(row_lon["input_hl"] + row_chai["input_hl"], 2) == 20.0
+
+
 def test_pack_output_by_category_invalid_group_by_rejected(client, admin_h):
     r = client.get("/api/reports/pack-output-by-category", headers=admin_h,
                    params={"year": 2031, "month": 6, "group_by": "nonsense"})

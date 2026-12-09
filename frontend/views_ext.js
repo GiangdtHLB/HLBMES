@@ -447,7 +447,7 @@
       const found = await GET(`/batches?search=${encodeURIComponent(q)}`).catch(() => []);
       return found.map(b => ({ value: b.batch_id, label: batchLabel(b), labelHtml: batchLabelHtml(b) }));
     });
-    $("dp_go").onclick = () => guard(async () => {
+    $("dp_go").onclick = () => guardBtn($("dp_go"), async () => {
       const bid = $("dp_batch").value;
       const lotId = $("dp_lot").value || null;
       const reason = $("dp_lot_reason").value.trim() || null;
@@ -563,7 +563,7 @@
         sel.value = nextAlt.lot_id;
         wireLotSelectFifo(sel);
       });
-      $("sg_apply").onclick = () => guard(async () => {
+      $("sg_apply").onclick = () => guardBtn($("sg_apply"), async () => {
         // Chỉ chặn khi dòng nào đó BỊ THIẾU tồn NHƯNG người dùng vẫn đang cố cấp 1 phần dở dang
         // (SL thực tế > 0 nhưng < Còn thiếu) — nếu người dùng chủ động để SL thực tế = 0 (không
         // lấy vật tư đó lần này) thì KHÔNG tính là lỗi, vẫn cho áp dụng bình thường các dòng khác
@@ -607,7 +607,7 @@
     });
     // Backflush tạm thời tắt (yêu cầu người dùng 2026-09-01) — bỏ HTML nút/ô nhập ở trên nhưng
     // giữ nguyên hàm xử lý, chỉ gắn khi nút còn tồn tại, để bật lại dễ dàng.
-    if ($("bf_go")) $("bf_go").onclick = () => guard(async () => {
+    if ($("bf_go")) $("bf_go").onclick = () => guardBtn($("bf_go"), async () => {
       const bid = $("dp_batch").value;
       const r = await POST(`/dispense/${bid}/backflush`, { produced_qty: num("bf_qty") || 0 });
       toast(`Backflush ${r.dispense_code}: ${r.lines.length} dòng` + (r.skipped.length ? `, ${r.skipped.length} bỏ qua` : "")); refresh();

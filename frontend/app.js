@@ -272,6 +272,17 @@ function toast(msg, kind = "ok") {
 }
 async function guard(fn) { try { await fn(); } catch (e) { toast(e.message, "err"); } }
 
+// Như guard(), nhưng disable luôn nút bấm trong lúc đang xử lý — chặn double-submit (bấm 2 lần
+// liên tiếp/double-click trước khi request đầu xong). Dùng cho các nút gọi API có side-effect
+// thật (trừ tồn kho, ghi tiêu thụ...) như "Cấp liệu"/"Áp dụng gợi ý"/"Backflush" — bug thực tế
+// 2026-12: 2 click cách nhau <1s tạo 2 phiếu Dispense độc lập, mỗi phiếu đều trừ tồn/ghi tiêu
+// thụ thật, làm "Thực tế" bị ghi gấp đôi (mẻ 3022, 3033, 2026-10-31).
+async function guardBtn(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, "err"); } finally { btn.disabled = false; }
+}
+
 // Tải file từ endpoint yêu cầu Authorization header (thẻ <a href> thường không gửi được header
 // này) — fetch kèm token, đọc về Blob rồi bấm giả 1 link tạm để trình duyệt lưu file.
 async function downloadFile(path, filename) {
@@ -4877,7 +4888,26 @@ async function showBatchPackLot(packLotId) {
     }
   }
   if ($("pk_approve")) $("pk_approve").onclick = () => guard(async () => {
-    const r = await POST(`/batch-pack-lots/${packLotId}/approve`, {});
+    // Còn FAIL (biết trước từ pkQc, không cần hỏi lại server) -> hỏi lý do NGAY, khỏi phải bấm 2
+    // lần. Trường hợp còn Deviation MỞ (qc có thể đã sạch, không thấy từ pkQc) thì backend tự
+    // chặn + báo lý do cần nhập — bắt lỗi đó để hỏi lại 1 lần nữa rồi gửi lại, khỏi phải tự dò
+    // trước điều kiện đó ở phía UI (mirror pk_del: hỏi lý do khi biết trước cần, tin backend
+    // chặn khi không biết trước được).
+    let reason = "";
+    if (pkQc && !pkQc.can_release && !pkQc.pending.length) {
+      reason = (prompt("Lô thành phẩm này còn chỉ tiêu FAIL — Trưởng phòng KCS phải nhập lý do duyệt:") || "").trim();
+      if (!reason) return;
+    }
+    let r;
+    try {
+      r = await POST(`/batch-pack-lots/${packLotId}/approve`, { reason });
+    } catch (e) {
+      if (!reason && /nhập lý do duyệt/.test(e.message)) {
+        reason = (prompt(e.message) || "").trim();
+        if (!reason) return;
+        r = await POST(`/batch-pack-lots/${packLotId}/approve`, { reason });
+      } else throw e;
+    }
     toast("Đã duyệt KCS lô thành phẩm" + (r.qc_has_fail ? " (còn chỉ tiêu FAIL — cảnh báo)" : "")); showBatchPackLot(packLotId);
   });
   if ($("pk_wms_alloc_wrap")) {
