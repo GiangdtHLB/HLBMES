@@ -14,7 +14,7 @@ import re
 from datetime import timedelta
 from typing import Optional
 
-from sqlalchemy import func, select, true
+from sqlalchemy import false, func, select, true, update
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
@@ -1916,7 +1916,7 @@ def delete_filter_lot(db: Session, filter_lot_id: str, user: User, reason: str =
     db.commit()
 
 
-def approve_filter_lot(db: Session, filter_lot_id: str, user: User) -> dict:
+def approve_filter_lot(db: Session, filter_lot_id: str, user: User, reason: Optional[str] = None) -> dict:
     """KCS ký duyệt lô lọc — yêu cầu đã khai đủ chỉ tiêu bắt buộc (stage "loc", scope_type
     "batch_filter_lot"), mirror approve_filter. Set `qc_approved` (cờ riêng, KHÁC
     quality_status vốn đã mặc định RELEASED ngay từ lúc tạo) — đây là tín hiệu THẬT để biết
@@ -1939,17 +1939,30 @@ def approve_filter_lot(db: Session, filter_lot_id: str, user: User) -> dict:
                                         finished_product_id=fl.finished_product_id, category=fl.category)
     if status["pending"]:
         raise DomainError(f"Còn thiếu chỉ tiêu bắt buộc (lọc): {', '.join(status['pending'])}.")
-    # with_for_update(): khóa lô lọc trước khi ghi qc_approved — 2 lần bấm "Duyệt KCS" gần như
-    # đồng thời đều có thể qua được check "fl.qc_approved" ở trên rồi cùng ghi audit (mirror
-    # approve_pack_lot, cùng lớp race đã sửa cho split/update_qty, 2026-09-15).
-    fl = db.execute(select(BatchFilterLot).where(
-        BatchFilterLot.filter_lot_id == filter_lot_id).with_for_update()).scalar_one()
-    if fl.qc_approved:
+    # Có chỉ tiêu FAIL hoặc còn deviation mở trên lô lọc này -> chỉ Trưởng phòng KCS (quyền
+    # "quality.capa_approve_kcs") mới được duyệt, kèm bắt buộc lý do — mirror approve_pack_lot
+    # (yêu cầu người dùng 2026-12-09: lô lọc còn FAIL cũng phải qua đúng chốt chặn như lô thành
+    # phẩm, không chỉ chặn ở bước sau).
+    has_open_deviation = db.execute(select(func.count()).select_from(Deviation).where(
+        Deviation.scope_type == "batch_filter_lot", Deviation.scope_id == filter_lot_id,
+        Deviation.state != DeviationState.CLOSED.value)).scalar_one() > 0
+    if status["has_fail"] or has_open_deviation:
+        require_perm(user, "quality.capa_approve_kcs")
+        if not (reason or "").strip():
+            raise DomainError("Lô lọc có chỉ tiêu FAIL hoặc còn Deviation mở — Trưởng phòng KCS phải nhập lý do duyệt.")
+    # UPDATE nguyên tử có điều kiện (WHERE qc_approved = false) thay cho with_for_update() cũ —
+    # with_for_update() không có tác dụng thật trên dialect SQL Server của SQLAlchemy (mirror
+    # approve_pack_lot, lỗi #1/#1-tương-tự "ultrareview" 2026-12-09).
+    result = db.execute(
+        update(BatchFilterLot)
+        .where(BatchFilterLot.filter_lot_id == filter_lot_id, BatchFilterLot.qc_approved == false())
+        .values(qc_approved=True, qc_approved_by=user.username, qc_approved_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
         raise DomainError("Lô lọc này đã được duyệt.")
-    fl.qc_approved = True
-    fl.qc_approved_by = user.username
-    fl.qc_approved_at = utcnow()
-    record_audit(db, entity_type="batch_filter_lot", entity_id=filter_lot_id, action="approve", actor=user)
+    record_audit(db, entity_type="batch_filter_lot", entity_id=filter_lot_id, action="approve", actor=user,
+                reason=reason)
     db.commit()
     return {"filter_lot_id": filter_lot_id, "qc_approved": True, "qc_has_fail": status["has_fail"]}
 

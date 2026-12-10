@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..schemas import (
+    BatchFilterLotApproveIn,
     BatchFilterLotBatchOut,
     BatchFilterLotDrawIn,
     BatchFilterLotEditIn,
@@ -309,8 +310,9 @@ def delete_filter_lot(filter_lot_id: str, reason: str = None, db: Session = Depe
 
 
 @router.post("/batch-filter-lots/{filter_lot_id}/approve")
-def approve_filter_lot(filter_lot_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return svc.approve_filter_lot(db, filter_lot_id, user)
+def approve_filter_lot(filter_lot_id: str, payload: BatchFilterLotApproveIn = BatchFilterLotApproveIn(),
+                       db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return svc.approve_filter_lot(db, filter_lot_id, user, payload.reason)
 
 
 @router.post("/batch-filter-lots/{filter_lot_id}/empty", response_model=BatchFilterLotOut)

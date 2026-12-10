@@ -670,6 +670,60 @@ def test_approve_pack_lot_without_fail_allows_plain_kcs(client, admin_h, kcs_h):
     assert ok.json()["qc_has_fail"] is False
 
 
+def test_approve_filter_lot_with_fail_requires_kcs_truongphong(client, admin_h, kcs_h, kcs_truongphong_h):
+    """Lô lọc còn chỉ tiêu FAIL cũng phải qua đúng chốt chặn như lô thành phẩm (yêu cầu người
+    dùng 2026-12-09: "Lọc nếu có chỉ tiêu fail thì cũng cần phải trưởng phòng KCS duyệt, và cũng
+    phải đưa ra lý do") — mirror test_approve_pack_lot_with_fail_requires_kcs_truongphong."""
+    batch_id = _make_batch(client, admin_h, None)
+    _run_batch_to_completed(client, admin_h, batch_id)
+    tank = client.post("/api/batch-tanks", headers=admin_h,
+                       json={"batch_ids": [batch_id], "tank_code": "TANK-APPRFLFAIL01"})
+    assert tank.status_code == 201, tank.text
+    to_bbt = _make_bbt_line(client, admin_h, "APPRFLFAIL01")
+
+    group_id, code = _make_group_with_param(client, admin_h, "APPRFLFAIL01")
+    link = client.post("/api/qc/stage-groups", headers=admin_h,
+                       json={"stage": "loc", "group_id": group_id, "mandatory": True})
+    assert link.status_code == 201, link.text
+    try:
+        draw = client.post("/api/batch-filter-lots", headers=admin_h, json={
+            "filter_lot_code": "FLOT-APPRFLFAIL01", "to_bbt": to_bbt,
+            "sources": [{"source_type": "tank", "source_tank_id": tank.json()["tank_id"]}],
+            "category": "Bia lon",
+        })
+        assert draw.status_code == 201, draw.text
+        filter_lot_id = draw.json()["filter_lot_id"]
+        src = client.get(f"/api/batch-filter-lots/{filter_lot_id}/sources", headers=admin_h).json()[0]
+        fin = _finish_source(client, admin_h, src, 900)
+        assert fin.status_code == 200, fin.text
+
+        rec = client.post("/api/brewing/qc-results", headers=admin_h,
+                          json={"stage": "loc", "scope_type": "batch_filter_lot", "scope_id": filter_lot_id,
+                                "parameter": code, "value": 99, "lower_limit": 1, "upper_limit": 10})
+        assert rec.status_code == 201, rec.text
+
+        forbidden = client.post(f"/api/batch-filter-lots/{filter_lot_id}/approve", headers=kcs_h)
+        assert forbidden.status_code == 403, forbidden.text
+
+        no_reason = client.post(f"/api/batch-filter-lots/{filter_lot_id}/approve", headers=kcs_truongphong_h,
+                                json={})
+        assert no_reason.status_code in (400, 409), no_reason.text
+        assert "lý do duyệt" in no_reason.json()["detail"]
+
+        ok = client.post(f"/api/batch-filter-lots/{filter_lot_id}/approve", headers=kcs_truongphong_h,
+                         json={"reason": "Đã đánh giá rủi ro, cho phép lọc tiếp có kiểm soát"})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["qc_approved"] is True
+        assert ok.json()["qc_has_fail"] is True
+
+        audit = client.get("/api/audit", headers=admin_h,
+                           params={"entity_id": filter_lot_id, "action": "approve"})
+        assert audit.status_code == 200, audit.text
+        assert audit.json()[0]["reason"] == "Đã đánh giá rủi ro, cho phép lọc tiếp có kiểm soát"
+    finally:
+        client.delete(f"/api/qc/stage-groups/{link.json()['link_id']}", headers=admin_h)
+
+
 def test_approve_filter_lot_blocked_when_category_scoped_param_missing(client, admin_h):
     """Lỗi #8 (ultrareview 2026-12): approve_filter_lot quên truyền category=fl.category cho
     stage_qc_status, khiến required_params_for_stage tự coi như category=None, LOẠI HẲN nhóm chỉ

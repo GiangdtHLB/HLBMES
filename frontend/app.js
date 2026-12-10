@@ -4034,6 +4034,9 @@ async function showBatchFilterLot(filterLotId) {
   if (f.category) qcQs += `&category=${encodeURIComponent(f.category)}`;
   if (f.finished_product_id) qcQs += `&finished_product_id=${encodeURIComponent(f.finished_product_id)}`;
   const qc = await GET(`/brewing/qc-status?${qcQs}`).catch(() => null);
+  // "Lý do duyệt" khi còn FAIL/deviation mở (yêu cầu người dùng 2026-12-09) — mirror pkAudit ở
+  // showBatchPackLot, đọc lại audit log thay vì thêm cột riêng.
+  const flApproveAudit = (await GET(`/audit?entity_id=${filterLotId}&entity_type=batch_filter_lot&action=approve&limit=1`).catch(() => []))[0] || null;
   const sourceLabel = (s) => s.source_label || (s.source_type === "tank" ? `Tank ${s.source_tank_id.slice(0, 8)}` : `Lọc lại từ ${s.source_filter_lot_id.slice(0, 8)} (${esc(s.reason || "")})`);
   const canAdd = !batches.length || !!batches[batches.length - 1].ended_at;
   const lk = f.locked;   // Hồ sơ EBR đã khóa -> sửa/xóa mẻ lọc, hoàn thành lọc, duyệt KCS đều bị
@@ -4043,6 +4046,9 @@ async function showBatchFilterLot(filterLotId) {
     <dl class="detail">
       <dt>Trạng thái</dt><dd>${statusBadge(FILTER_LOT_BADGE_CLASS[f.status], f.status_label)}</dd>
       <dt>Chất lượng</dt><dd>${badge(f.quality_status)}</dd>
+      <dt>Duyệt KCS</dt><dd>${f.qc_approved ? badge("released") + ` bởi ${esc(f.qc_approved_by)} lúc ${fmt(f.qc_approved_at)}`
+        + (flApproveAudit && flApproveAudit.reason ? ` — <span class="muted">Lý do: ${esc(flApproveAudit.reason)}</span>` : "")
+        : badge("pending") + " chưa duyệt"}</dd>
       <dt>Loại bia</dt><dd>${flBt ? esc(flBt.name) : "(chưa chọn)"}${f.beer_type_mismatch
         ? ' <span class="badge critical" title="Loại bia đã chọn khác Dịch bia gốc của tank/lô lọc nguồn">⚠ Không phải Dịch bia gốc</span>' : ""}</dd>
       <dt>Loại sản phẩm</dt><dd>${esc(f.category || "(Mọi loại sản phẩm)")}</dd>
@@ -4155,7 +4161,24 @@ async function showBatchFilterLot(filterLotId) {
     showBatchFilterLot(f.refilter_target_filter_lot_id);
   };
   if ($("fl_approve")) $("fl_approve").onclick = () => guard(async () => {
-    const r = await POST(`/batch-filter-lots/${filterLotId}/approve`, {});
+    // Còn FAIL (biết trước từ qc, không cần hỏi lại server) -> hỏi lý do NGAY, khỏi phải bấm 2
+    // lần. Trường hợp còn Deviation MỞ (qc có thể đã sạch, không thấy từ qc) thì backend tự
+    // chặn + báo lý do cần nhập — bắt lỗi đó để hỏi lại 1 lần nữa rồi gửi lại (mirror pk_approve).
+    let reason = "";
+    if (qc && !qc.can_release && !qc.pending.length) {
+      reason = (prompt("Lô lọc này còn chỉ tiêu FAIL — Trưởng phòng KCS phải nhập lý do duyệt:") || "").trim();
+      if (!reason) return;
+    }
+    let r;
+    try {
+      r = await POST(`/batch-filter-lots/${filterLotId}/approve`, { reason });
+    } catch (e) {
+      if (!reason && /nhập lý do duyệt/.test(e.message)) {
+        reason = (prompt(e.message) || "").trim();
+        if (!reason) return;
+        r = await POST(`/batch-filter-lots/${filterLotId}/approve`, { reason });
+      } else throw e;
+    }
     toast("Đã duyệt KCS lô lọc" + (r.qc_has_fail ? " (còn chỉ tiêu FAIL — cảnh báo)" : "")); showBatchFilterLot(filterLotId);
   });
   $("fl_trace").onclick = () => goTraceBackward(f.filter_lot_code);
@@ -4666,9 +4689,10 @@ async function showBatchPackLot(packLotId) {
   const pkQc = await GET(`/brewing/qc-status?${pkQcQs}`).catch(() => null);
   // "Người nhập/ngày giờ nhập" cho Giờ bắt đầu chiết/SL cấp chiết — mirror showBatch, đọc lại
   // audit log mới nhất của 2 action này thay vì thêm cột riêng (yêu cầu người dùng 2026-09-16).
-  const pkAudit = await GET(`/audit?entity_id=${packLotId}&entity_type=batch_pack_lot&action=update_qty,update_pack_date&limit=20`).catch(() => []);
+  const pkAudit = await GET(`/audit?entity_id=${packLotId}&entity_type=batch_pack_lot&action=update_qty,update_pack_date,approve&limit=20`).catch(() => []);
   const pkLastAudit = (action) => pkAudit.find(a => a.action === action) || null;
   const qtyAudit = pkLastAudit("update_qty"), dateAudit = pkLastAudit("update_pack_date");
+  const approveAudit = pkLastAudit("approve");
   // Gợi ý giờ ca theo quy ước 3 ca cố định của nhà máy (06-14/14-22/22-06 ngày sau), neo theo
   // ngày bắt đầu chiết — chỉ dùng làm mặc định khi CHƯA lưu giờ thật cho ca đó (không đè giờ
   // đã ghi nhận thật).
@@ -4705,7 +4729,9 @@ async function showBatchPackLot(packLotId) {
         <button class="btn sm sec" id="pk_qty_save" ${dis}>Lưu SL</button>
         <span class="muted" style="font-size:12px;white-space:nowrap;margin-left:6px">${qtyAudit ? _flAuditText(qtyAudit.actor, qtyAudit.ts) : ""}</span></dd>
       <dt>Số lô bia</dt><dd>${esc(p.lot_no || "—")}</dd>
-      <dt>Duyệt KCS</dt><dd>${p.approved ? badge("released") + ` bởi ${esc(p.approved_by)} lúc ${fmt(p.approved_at)}` : badge("pending") + " chưa duyệt"}</dd>
+      <dt>Duyệt KCS</dt><dd>${p.approved ? badge("released") + ` bởi ${esc(p.approved_by)} lúc ${fmt(p.approved_at)}`
+        + (approveAudit && approveAudit.reason ? ` — <span class="muted">Lý do: ${esc(approveAudit.reason)}</span>` : "")
+        : badge("pending") + " chưa duyệt"}</dd>
       <dt>Nhập kho thành phẩm</dt><dd>${p.stocked ? badge("released") + ` bởi ${esc(p.stocked_by)} lúc ${fmt(p.stocked_at)}` : badge("pending") + " chưa nhập kho"}</dd>
       <dt>Người tạo / Ngày giờ tạo</dt><dd class="muted">${esc(p.created_by || "—")} · ${fmt(p.created_at)}</dd>
     </dl>
