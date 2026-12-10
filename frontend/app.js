@@ -12231,7 +12231,8 @@ VIEWS.reports = async function () {
     { key: "brewhouse_steps", label: "Log hệ nấu" }, { key: "brewhouse_cycle", label: "Thời gian cả mẻ nấu" },
     { key: "tank_rotation", label: "Tank lên men" },
     { key: "pack_by_category", label: "Sản lượng chiết" }, { key: "pack_cumulative", label: "Chiết lũy kế" },
-    { key: "brew_volume", label: "Sản lượng nấu" }, { key: "qc_trend", label: "QC theo công đoạn" },
+    { key: "brew_volume", label: "Sản lượng nấu" }, { key: "monthly_overview", label: "Tổng quan theo tháng" },
+    { key: "qc_trend", label: "QC theo công đoạn" },
     { key: "fermentation_curve", label: "Đánh giá QTLM theo tank" },
     { key: "qc_min_max_avg", label: "KCS Min-Max-AVG" }, { key: "qc_analysis_count", label: "KCS đếm số lần phân tích" },
     { key: "yield_detail", label: "BC hiệu suất chi tiết" },
@@ -12834,6 +12835,39 @@ VIEWS.reports = async function () {
           <td>${bvRep.total.v_dich.toLocaleString("vi-VN")}</td></tr></tfoot>` : ""}
       </table></div>
     </div>`;
+  } else if (sec === "monthly_overview") {
+    // BC tổng quan theo tháng (Mẻ nấu/Dịch nấu/SL chiết/SL lọc) + lũy kế năm — yêu cầu người
+    // dùng 2026-12-10.
+    const now3 = new Date();
+    const moYear = SUB.reports_mo_year || now3.getFullYear();
+    const moRep = await GET(`/reports/monthly-production-overview?year=${moYear}`);
+    const moItems = moRep.items || [];
+    body = `<div class="panel"><h2>BC tổng quan theo tháng</h2>
+      <div class="muted" style="margin-bottom:8px">Mẻ nấu nhóm theo ngày nấu, Chiết nhóm theo ngày đóng gói, Lọc nhóm theo ngày hoàn thành lọc. Cột "Lũy kế" cộng dồn từ tháng 1 tới tháng đó.</div>
+      <div class="row">
+        <div class="field"><label>Năm</label><input id="rmo_year" type="number" value="${moYear}" style="width:90px"/></div>
+        <button class="btn" id="rmo_apply" style="align-self:flex-end">Xem</button>
+      </div>
+      <div class="tablewrap"><table id="t_monthoverview">
+        <thead><tr><th>Tháng</th>
+          <th>Số mẻ nấu</th><th>Lũy kế</th>
+          <th>Dịch nấu (lít)</th><th>Lũy kế</th>
+          <th>SL chiết (lít)</th><th>Lũy kế</th>
+          <th>SL lọc (hl)</th><th>Lũy kế</th></tr></thead>
+        <tbody>${moItems.map(r => `<tr>
+          <td>Tháng ${r.month}</td>
+          <td>${r.batch_count.toLocaleString("vi-VN")}</td><td class="muted">${r.batch_count_cum.toLocaleString("vi-VN")}</td>
+          <td>${r.wort_l.toLocaleString("vi-VN")}</td><td class="muted">${r.wort_l_cum.toLocaleString("vi-VN")}</td>
+          <td>${r.pack_l.toLocaleString("vi-VN")}</td><td class="muted">${r.pack_l_cum.toLocaleString("vi-VN")}</td>
+          <td>${r.filter_hl.toLocaleString("vi-VN")}</td><td class="muted">${r.filter_hl_cum.toLocaleString("vi-VN")}</td>
+          </tr>`).join("")}</tbody>
+        <tfoot><tr style="font-weight:700"><td>Tổng cộng</td>
+          <td colspan=2>${moRep.total.batch_count.toLocaleString("vi-VN")}</td>
+          <td colspan=2>${moRep.total.wort_l.toLocaleString("vi-VN")}</td>
+          <td colspan=2>${moRep.total.pack_l.toLocaleString("vi-VN")}</td>
+          <td colspan=2>${moRep.total.filter_hl.toLocaleString("vi-VN")}</td></tr></tfoot>
+      </table></div>
+    </div>`;
   } else if (sec === "qc_trend") {
     // Port từ các báo cáo "histogram/SPC theo Nhóm chỉ tiêu" của phần mềm cũ (6 công đoạn:
     // dịch nha/lên men/sau lọc/thành phẩm/NVL/nước) — thực chất là 1 biểu đồ xu hướng/kiểm soát
@@ -13160,6 +13194,12 @@ VIEWS.reports = async function () {
     $("rbv_apply").onclick = () => {
       SUB.reports_bv_year = parseInt($("rbv_year").value);
       SUB.reports_bv_month = parseInt($("rbv_month").value);
+      render("reports");
+    };
+  }
+  if (sec === "monthly_overview") {
+    $("rmo_apply").onclick = () => {
+      SUB.reports_mo_year = parseInt($("rmo_year").value);
       render("reports");
     };
   }

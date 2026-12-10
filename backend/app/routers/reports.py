@@ -251,6 +251,13 @@ def brew_volume_by_product_report(year: int, month: int, db: Session = Depends(g
     return production_reports.brew_volume_by_product(db, year, month)
 
 
+@router.get("/monthly-production-overview")
+def monthly_production_overview_report(year: int, db: Session = Depends(get_db),
+                                       user: User = Depends(get_current_user)):
+    from ..services import production_reports
+    return production_reports.monthly_production_overview(db, year)
+
+
 # ---- BC Tank lên men (quay vòng) — yêu cầu người dùng 2026-11-12: "Làm cho tôi 1 báo cáo về
 # tank lên men như file excel bạn làm, tank lên men thể hiện cả dung tích nhé" ----
 @router.get("/tank-rotation")
