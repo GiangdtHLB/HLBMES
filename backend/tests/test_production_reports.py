@@ -12,7 +12,7 @@ import os
 import tempfile
 
 _TMP = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-os.environ["MES_DATABASE_URL"] = f"sqlite:///{_TMP.name}"
+os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{_TMP.name}"
 os.environ["MES_DEV_HEADER_AUTH"] = "0"
 os.environ["MES_RL_ENABLED"] = "0"
 os.environ["MES_ADMIN_PASSWORD"] = "AdminTest123"
@@ -294,3 +294,54 @@ def test_pack_output_by_category_invalid_group_by_rejected(client, admin_h):
     r = client.get("/api/reports/pack-output-by-category", headers=admin_h,
                    params={"year": 2031, "month": 6, "group_by": "nonsense"})
     assert r.status_code == 409, r.text
+
+
+def test_monthly_production_overview_groups_by_month_with_cumulative(client, admin_h):
+    """BC tổng quan theo tháng (yêu cầu người dùng 2026-12-10: "số mẻ nấu/tháng, dịch nấu/tháng,
+    sản lượng chiết/tháng, sản lượng lọc/tháng... lũy kế năm") — dùng tháng 9/11 (khác mọi test
+    khác trong file này dùng tháng 6) để tránh lẫn dữ liệu. "Sản lượng lọc" nhóm theo
+    BatchFilterLot.ended_at, mặc định = utcnow() lúc "Kết thúc mẻ lọc" nên phải gọi finish lại
+    lần 2 với `ended_at` tường minh để dời đúng về tháng test (mirror sửa giờ thực tế qua popup
+    "Sửa", xem finish_filter_lot_batch)."""
+    def _set_filter_ended_at(filter_lot_id, dich_nha_hl, ended_at_iso):
+        batches = client.get(f"/api/batch-filter-lots/{filter_lot_id}/batches", headers=admin_h).json()
+        src = client.get(f"/api/batch-filter-lots/{filter_lot_id}/sources", headers=admin_h).json()[0]
+        r = client.put(f"/api/batch-filter-lots/batches/{batches[0]['batch_link_id']}/finish", headers=admin_h,
+                       json={"draws": [{"source_link_id": src["link_id"], "dich_nha_hl": dich_nha_hl}],
+                            "nuoc_bai_khi_hl": 0, "ended_at": ended_at_iso})
+        assert r.status_code == 200, r.text
+
+    built9 = _build_batch_to_pack(client, admin_h, "RPTMO01", "2031-09-05T08:00:00+00:00",
+                                  dich_nha_hl=20, pack_qty=2000, category="Bia lon test mo",
+                                  pack_date_iso="2031-09-20T10:00:00+00:00")
+    _set_filter_ended_at(built9["filter_lot_id"], 20, "2031-09-20T12:00:00+00:00")
+
+    built11 = _build_batch_to_pack(client, admin_h, "RPTMO02", "2031-11-05T08:00:00+00:00",
+                                   dich_nha_hl=5, pack_qty=500, category="Bia lon test mo",
+                                   pack_date_iso="2031-11-10T10:00:00+00:00")
+    _set_filter_ended_at(built11["filter_lot_id"], 5, "2031-11-10T12:00:00+00:00")
+
+    rpt = client.get("/api/reports/monthly-production-overview", headers=admin_h, params={"year": 2031}).json()
+    items = {r["month"]: r for r in rpt["items"]}
+    assert len(items) == 12
+
+    sep, nov = items[9], items[11]
+    assert sep["batch_count"] >= 1 and sep["wort_l"] >= 2000 - 1e-6
+    assert sep["pack_l"] >= 2000 - 1e-6 and sep["filter_hl"] >= 20 - 1e-6
+    assert nov["batch_count"] >= 1 and nov["wort_l"] >= 500 - 1e-6
+    assert nov["pack_l"] >= 500 - 1e-6 and nov["filter_hl"] >= 5 - 1e-6
+
+    # Lũy kế phải = tổng dồn đúng tới tháng đó — kiểm tra bất biến này chứ không chốt giá trị
+    # tuyệt đối (giá trị tuyệt đối phụ thuộc dữ liệu từ các test khác CÙNG chạy trong năm 2031).
+    running = {"batch_count": 0, "wort_l": 0.0, "pack_l": 0.0, "filter_hl": 0.0}
+    for m in range(1, 13):
+        r = items[m]
+        running["batch_count"] += r["batch_count"]
+        running["wort_l"] = round(running["wort_l"] + r["wort_l"], 2)
+        running["pack_l"] = round(running["pack_l"] + r["pack_l"], 2)
+        running["filter_hl"] = round(running["filter_hl"] + r["filter_hl"], 2)
+        assert r["batch_count_cum"] == running["batch_count"]
+        assert abs(r["wort_l_cum"] - running["wort_l"]) < 0.5
+        assert abs(r["pack_l_cum"] - running["pack_l"]) < 0.5
+        assert abs(r["filter_hl_cum"] - running["filter_hl"]) < 0.5
+    assert rpt["total"]["batch_count"] == running["batch_count"]

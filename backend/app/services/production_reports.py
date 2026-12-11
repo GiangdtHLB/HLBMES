@@ -292,6 +292,56 @@ def brew_volume_by_product(db: Session, year: int, month: int) -> dict:
             "total": {"batch_count": total_batch_count, "v_dich": total_v_dich}}
 
 
+def monthly_production_overview(db: Session, year: int) -> dict:
+    """BC tổng quan theo tháng trong 1 năm — mỗi dòng 1 tháng (1-12): số mẻ nấu, dịch nấu
+    (BatchExecution.actual_qty, lít), sản lượng chiết (BatchPackLot.qty, lít), sản lượng lọc
+    (BatchFilterLot.volume_hl, hl) — kèm lũy kế từ tháng 1 cho cả 4 chỉ tiêu (yêu cầu người dùng
+    2026-12-10: "làm cho tôi 1 báo cáo số mẻ nấu/tháng, dịch nấu/tháng, sản lượng chiết/tháng,
+    sản lượng lọc/tháng, cho lọc theo năm, group theo tháng, và 1 cột lũy kế năm" — cả 4 chỉ
+    tiêu đều có lũy kế riêng). "Mẻ nấu" nhóm theo start_at, "Chiết" nhóm theo pack_date, "Lọc"
+    nhóm theo ended_at (mốc "Hoàn thành lọc" — BatchFilterLot không có ngày riêng nào khác)."""
+    year_start = datetime(year, 1, 1, tzinfo=timezone.utc)
+    year_end = datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+
+    batches = db.execute(select(BatchExecution).where(
+        BatchExecution.start_at >= year_start, BatchExecution.start_at <= year_end)).scalars().all()
+    pack_lots = db.execute(select(BatchPackLot).where(
+        BatchPackLot.pack_date >= year_start, BatchPackLot.pack_date <= year_end)).scalars().all()
+    filter_lots = db.execute(select(BatchFilterLot).where(
+        BatchFilterLot.ended_at >= year_start, BatchFilterLot.ended_at <= year_end)).scalars().all()
+
+    batch_count = [0] * 13
+    wort_l = [0.0] * 13
+    pack_l = [0.0] * 13
+    filter_hl = [0.0] * 13
+    for b in batches:
+        m = b.start_at.month
+        batch_count[m] += 1
+        wort_l[m] += b.actual_qty or 0.0
+    for p in pack_lots:
+        pack_l[p.pack_date.month] += p.qty or 0.0
+    for f in filter_lots:
+        filter_hl[f.ended_at.month] += f.volume_hl or 0.0
+
+    items = []
+    cum_batch = cum_wort = cum_pack = cum_filter = 0.0
+    for m in range(1, 13):
+        cum_batch += batch_count[m]
+        cum_wort += wort_l[m]
+        cum_pack += pack_l[m]
+        cum_filter += filter_hl[m]
+        items.append({
+            "month": m,
+            "batch_count": batch_count[m], "batch_count_cum": int(cum_batch),
+            "wort_l": round(wort_l[m], 2), "wort_l_cum": round(cum_wort, 2),
+            "pack_l": round(pack_l[m], 2), "pack_l_cum": round(cum_pack, 2),
+            "filter_hl": round(filter_hl[m], 2), "filter_hl_cum": round(cum_filter, 2),
+        })
+    return {"year": year, "items": items, "total": {
+        "batch_count": int(cum_batch), "wort_l": round(cum_wort, 2),
+        "pack_l": round(cum_pack, 2), "filter_hl": round(cum_filter, 2)}}
+
+
 def _tank_name_sort_key(tank_lm: str) -> tuple:
     """Sắp xếp tự nhiên theo tên tank (B01..B31 theo đúng thứ tự SỐ, không phải chuỗi — rồi tới
     các tank chữ khác như T05-LM/T06-LM) — mirror cách đã làm ở file Excel báo cáo tank lên men
