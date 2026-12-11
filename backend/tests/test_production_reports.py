@@ -345,3 +345,33 @@ def test_monthly_production_overview_groups_by_month_with_cumulative(client, adm
         assert abs(r["pack_l_cum"] - running["pack_l"]) < 0.5
         assert abs(r["filter_hl_cum"] - running["filter_hl"]) < 0.5
     assert rpt["total"]["batch_count"] == running["batch_count"]
+
+
+def test_monthly_production_overview_wort_converts_hl_to_litres(client, admin_h):
+    """Dữ liệu thật: BatchExecution.uom = "hl" cho mọi mẻ (actual_qty ~149 hl/mẻ). Cột "Dịch nấu
+    (lít)" phải quy đổi theo uom — trước đây cộng thẳng actual_qty nên nhỏ đi 100 lần so với cột
+    "SL chiết (lít)" ngay bên cạnh (gate 2026-12-11). Dùng năm 2033 để không lẫn test khác."""
+    from app.database import SessionLocal
+    from app.models.batches import BatchExecution
+
+    b_hl = _build_batch_to_pack(client, admin_h, "RPTUOM1", "2033-03-05T08:00:00+00:00",
+                                dich_nha_hl=10, pack_qty=900, category="Bia lon test uom",
+                                pack_date_iso="2033-03-20T10:00:00+00:00")
+    b_l = _build_batch_to_pack(client, admin_h, "RPTUOM2", "2033-04-05T08:00:00+00:00",
+                               dich_nha_hl=10, pack_qty=900, category="Bia lon test uom",
+                               pack_date_iso="2033-04-20T10:00:00+00:00")
+    db = SessionLocal()
+    try:
+        bh = db.get(BatchExecution, b_hl["batch_id"])
+        bh.uom, bh.actual_qty = "hl", 150.0      # 150 hl = 15.000 lít
+        bl = db.get(BatchExecution, b_l["batch_id"])
+        bl.uom, bl.actual_qty = "L", 15000.0     # đã là lít -> giữ nguyên
+        db.commit()
+    finally:
+        db.close()
+
+    items = {r["month"]: r for r in client.get("/api/reports/monthly-production-overview",
+                                                headers=admin_h, params={"year": 2033}).json()["items"]}
+    assert items[3]["wort_l"] == 15000.0
+    assert items[4]["wort_l"] == 15000.0
+    assert items[4]["wort_l_cum"] == 30000.0

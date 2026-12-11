@@ -317,7 +317,9 @@ def monthly_production_overview(db: Session, year: int) -> dict:
     for b in batches:
         m = b.start_at.month
         batch_count[m] += 1
-        wort_l[m] += b.actual_qty or 0.0
+        # actual_qty lưu theo ĐƠN VỊ của mẻ (b.uom) — dữ liệu thật đang là "hl" (~149 hl/mẻ),
+        # cộng thẳng rồi gắn nhãn "lít" làm Dịch nấu nhỏ đi 100 lần (gate 2026-12-11).
+        wort_l[m] += (b.actual_qty or 0.0) * (L_PER_HL if (b.uom or "").strip().lower() == "hl" else 1.0)
     for p in pack_lots:
         pack_l[p.pack_date.month] += p.qty or 0.0
     for f in filter_lots:
