@@ -146,7 +146,10 @@ const CH = {
         <rect x="${x0.toFixed(1)}" y="${y.toFixed(1)}" width="${(x1 - x0).toFixed(1)}" height="${barH}" rx="${barH / 2}" fill="${col}"/>
         <text x="${labelX.toFixed(1)}" y="${(y + barH / 2 + 4).toFixed(1)}" fill="var(--text)" font-size="12" text-anchor="${anchor}">${esc(String(disp))}</text>`;
     }).join("");
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">
+    // max-width chặn chữ phóng to quá cỡ khi panel chứa nó rộng hơn hẳn viewBox (vd đứng 1
+    // mình trong 1 hàng flex, không có panel khác chia đôi) — width:100% một mình sẽ kéo giãn
+    // cả SVG theo tỉ lệ viewBox, kéo theo font-size (đơn vị viewBox) to lên tương ứng.
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block;max-width:${W}px">
       ${gridlines}
       ${bars}
       ${axisLabel ? `<text x="${cx.toFixed(1)}" y="${(H - 6).toFixed(1)}" fill="var(--muted)" font-size="11" text-anchor="middle">${esc(axisLabel)}</text>` : ""}
@@ -191,7 +194,7 @@ const CH = {
   },
   // Cột nhóm N series (vd nhiều nhóm chỉ tiêu năng lượng theo kỳ):
   // categories=[label,...], series=[{label,color,values:[v theo từng category]}]
-  groupedN(categories, series, { height = 180, unit = "", target = 0 } = {}) {
+  groupedN(categories, series, { height = 180, unit = "", target = 0, fullNumbers = false, decimals = 0 } = {}) {
     if (!categories || !categories.length || !series || !series.length) return '<div class="muted">Không có dữ liệu.</div>';
     const W = Math.max(560, categories.length * 60), H = height, pad = { l: 44, r: 8, t: 22, b: 40 };
     const PAL = ["#3498db", "#f5a623", "#2ecc71", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22", "var(--muted)"];
@@ -200,7 +203,17 @@ const CH = {
     const n = series.length;
     const bw = (gw * 0.8) / n;
     const norm = (v) => (v / max) * (H - pad.t - pad.b);
-    const fmtV = (v) => v >= 1000 ? (v / 1000).toFixed(1) + "k" : (v ? Math.round(v) : "0");
+    // fullNumbers: hiện đủ số (vd keg Hạ Long, số nhỏ hơn hẳn lon/kWh) thay vì viết tắt "1.9k"
+    // — dùng cho biểu đồ mà số liệu nhỏ, rút gọn chỉ gây khó đọc chứ không giúp gọn hơn.
+    // decimals>0: giữ số lẻ (vd đơn vị "triệu lít" — số liệu quy mô nhỏ/vừa sẽ ra số thập phân,
+    // làm tròn về nguyên sẽ ra toàn "0").
+    const fmtV = (v) => {
+      if (!fullNumbers && v >= 1000) return (v / 1000).toFixed(1) + "k";
+      if (!v) return "0";
+      return decimals > 0
+        ? v.toLocaleString("vi-VN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })
+        : Math.round(v).toLocaleString("vi-VN");
+    };
     const bars = categories.map((cat, ci) => {
       const x0 = pad.l + ci * gw + gw * 0.1;
       const rects = series.map((s, si) => {
@@ -230,7 +243,7 @@ const CH = {
     return `<div>
       <div style="margin-bottom:4px">${legend}</div>
       <svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">
-        <text x="4" y="${pad.t - 6}" fill="var(--muted)" font-size="10">${max >= 1000 ? (max / 1000).toFixed(1) + "k" : Math.round(max)} ${esc(unit)}</text>
+        <text x="4" y="${pad.t - 6}" fill="var(--muted)" font-size="10">${fmtV(max)} ${esc(unit)}</text>
         <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="var(--border)"/>${bars}${targetLine}
       </svg></div>`;
   },

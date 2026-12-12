@@ -81,11 +81,12 @@ def material_norm(days: int = 90, product_id: str = None, db: Session = Depends(
             "batches": batch_rows}
 
 
-# ---- Báo cáo sản lượng chiết (lon) thật từ CSDL SCADA ngoài (SqlConnection.purpose="filling") ----
+# ---- Báo cáo sản lượng chiết (lon/keg) thật từ CSDL SCADA ngoài (SqlConnection.purpose theo
+# nhà máy — xem services/filling_external.py::SITE_PURPOSE) ----
 @router.get("/filling-bounds")
-def filling_bounds(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def filling_bounds(site: str = "dm", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     from ..services import filling_external
-    return filling_external.data_bounds(db)
+    return filling_external.data_bounds(db, site)
 
 
 @router.get("/filling-realtime")
@@ -103,10 +104,10 @@ def brewhouse_realtime(db: Session = Depends(get_db), user: User = Depends(get_c
 
 
 @router.get("/brewhouse-overview")
-def brewhouse_overview(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def brewhouse_overview(site: str = "dm", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Trạng thái tức thời TOÀN BỘ thiết bị hệ nấu (nồi gạo + 2 dây nấu), 1 lượt duy nhất."""
     from ..services import brewhouse_external
-    return brewhouse_external.brewhouse_overview(db)
+    return brewhouse_external.brewhouse_overview(db, site)
 
 
 # ---- BC log từng bước hệ nấu (tự ghi khi chuyển bước/về Idle, xem services/brewhouse_log.py)
@@ -131,16 +132,16 @@ def brewhouse_cycle_report(ba_year: int = None, ba_order_no: str = None, ba_batc
 
 
 @router.get("/filling-report")
-def filling_report(date_from: datetime = None, date_to: datetime = None,
+def filling_report(date_from: datetime = None, date_to: datetime = None, site: str = "dm",
                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     from ..services import filling_external
     if not date_from or not date_to:
         # Mặc định: đúng 1 ngày gần nhất có dữ liệu — Ca 1 (06h) của ngày đó tới Ca 3 (06h ngày kế).
-        bounds = filling_external.data_bounds(db)
+        bounds = filling_external.data_bounds(db, site)
         ref_day = datetime.fromisoformat(bounds["max_date"])
         date_from = date_from or ref_day.replace(hour=filling_external.SHIFT_ANCHOR_HOUR, minute=0, second=0)
         date_to = date_to or (date_from + timedelta(hours=24))
-    return filling_external.filling_report(db, date_from, date_to)
+    return filling_external.filling_report(db, date_from, date_to, site)
 
 
 # ---- Tổng hợp cho Tổng quan (dashboard): lệnh/mẻ nấu-lọc-chiết + sản lượng chiết lon/keg ----
@@ -154,6 +155,54 @@ def dashboard_summary(db: Session = Depends(get_db), user: User = Depends(get_cu
 def qc_attention_alerts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     from ..services import dashboard as dashboard_svc
     return dashboard_svc.qc_attention_alerts(db)
+
+
+# "Tổng hợp 2 nhà máy" — màn hình DUY NHẤT đọc nhiều hơn 1 database cùng lúc (xem
+# dashboard_svc.company_overview) — KHÔNG dùng `db`/get_db (luôn chỉ bind đúng 1 nhà máy theo
+# phiên đang chọn), tự lấy session riêng cho từng nhà máy trong site_registry.
+@router.get("/company-overview")
+def company_overview(user: User = Depends(get_current_user)):
+    from ..services import dashboard as dashboard_svc
+    return dashboard_svc.company_overview()
+
+
+@router.get("/company-filling-report")
+def company_filling_report(user: User = Depends(get_current_user)):
+    """Sản lượng chiết CẢ nhiều nhà máy (lon Đông Mai + keg Hạ Long...), mỗi nhà máy tự mở đúng
+    session CỦA NÓ (sql_connection purpose="filling_*" nằm trong CHÍNH database nhà máy đó,
+    không tra được bằng session của nhà máy khác) — KHÔNG thể tái dùng /filling-report thẳng
+    cho nhà máy không phải site đang chọn của phiên gọi (xem company_overview)."""
+    from .. import site_registry
+    from ..services import filling_external
+    # mã site trong site_registry ("default"/"hl") KHÁC mã site báo cáo external SCADA
+    # ("dm"/"hl") — mirror frontend: current_site === "hl" ? "hl" : "dm".
+    out = []
+    for entry in site_registry.registry().values():
+        report_site = "hl" if entry.code == "hl" else "dm"
+        db = entry.sessionmaker()
+        try:
+            bounds = filling_external.data_bounds(db, report_site)
+            ref_day = datetime.fromisoformat(bounds["max_date"])
+            date_from = ref_day.replace(hour=filling_external.SHIFT_ANCHOR_HOUR, minute=0, second=0)
+            date_to = date_from + timedelta(hours=24)
+            # CHỈ gọi filling_report() 1 LẦN/nhà máy (khoảng CẢ NĂM, bao trùm cả tháng lẫn ngày
+            # gần nhất) — suy ra ngày/tháng/năm từ CÙNG 1 kết quả bằng
+            # period_totals_from_shifts(), KHÔNG gọi lại CSDL SCADA ngoài 3 lần/nhà máy (mỗi lần
+            # qua WAN, sự cố thực tế 2026-12-12: gọi 3 lần/nhà máy làm trang mất 30-40 giây).
+            year_start = ref_day.replace(
+                month=1, day=1, hour=filling_external.SHIFT_ANCHOR_HOUR, minute=0, second=0, microsecond=0)
+            report_year = filling_external.filling_report(db, year_start, date_to, report_site)
+            periods = filling_external.period_totals_from_shifts(report_year, ref_day)
+            out.append({"code": entry.code, "label": entry.label, "report_site": report_site,
+                       "ok": True, "report": periods["report"],
+                       "luy_ke_thang": periods["luy_ke_thang"], "luy_ke_nam": periods["luy_ke_nam"],
+                       "by_month": periods["by_month"]})
+        except Exception as exc:
+            out.append({"code": entry.code, "label": entry.label, "report_site": report_site,
+                       "ok": False, "error": str(exc)})
+        finally:
+            db.close()
+    return {"sites": out}
 
 
 @router.get("/overdue-action-alerts")

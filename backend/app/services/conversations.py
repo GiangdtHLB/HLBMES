@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..common import new_id, utcnow
-from ..database import SessionLocal
+from ..database import sessionmaker_for_site
 from ..errors import NotFoundError, PermissionError_
 from ..logging_config import get_logger
 from ..models.ai_memory import AiConversation, AiMessage
@@ -99,9 +99,11 @@ def _sse(obj: dict) -> str:
 def stream_chat_with_memory(user: User, message: str, conversation_id: str = None):
     """Generator SSE: tạo/nối hội thoại, stream token từ AI, lưu cả 2 lượt khi xong.
 
-    Tự mở SessionLocal riêng (an toàn cho StreamingResponse — không phụ thuộc get_db
-    đóng sớm). Phát: meta → delta*/tool* → done (hoặc error)."""
-    db = SessionLocal()
+    Tự mở session riêng (an toàn cho StreamingResponse — không phụ thuộc get_db đóng sớm),
+    nhưng PHẢI theo đúng nhà máy user.site_id đang chọn — không dùng SessionLocal() mặc định
+    thẳng, kẻo luôn chat nhầm vào dữ liệu nhà máy mặc định khi user đang ở nhà máy khác (lỗi
+    thật đã xác nhận 2026-12-12). Phát: meta → delta*/tool* → done (hoặc error)."""
+    db = sessionmaker_for_site(user.site_id)()
     try:
         if conversation_id:
             conv = _owned(db, conversation_id, user.username)

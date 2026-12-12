@@ -4,15 +4,28 @@ TotalCan là bộ đếm cộng dồn, shift_boundaries/ca_number phải tính �
 
 from datetime import datetime
 
+import pytest
+
+from app.errors import DomainError
 from app.services.filling_external import (
+    FIELD_TYPES,
+    _cast,
+    _shifts_from_candidates,
     aggregate_filling_values,
     ca_number,
+    combine_line_shifts,
     nearest_gap_hours,
     nearest_value,
     reliable_at_boundaries,
+    resolve_field_mapping_table,
     shift_boundaries,
     values_at_boundaries,
 )
+
+
+class _FakeMapping:
+    def __init__(self, source_table):
+        self.source_table = source_table
 
 
 def test_ca_number_boundaries():
@@ -192,3 +205,69 @@ def test_aggregate_filling_values_no_gap_matches_direct_diff():
     assert result["has_gap"] is False
     assert result["total_cans"] == 300  # 400 - 100
     assert all(not s["data_gap"] for s in result["shifts"])
+
+
+def test_combine_line_shifts_sums_all_lines_when_all_reliable():
+    """Hạ Long: 4 dây keg, không dây nào bị gap — tổng mỗi ca = cộng cans của cả 4 dây (xác nhận
+    người dùng 2026-12-12: 'số tổng chính là tổng của 4 line')."""
+    boundaries = shift_boundaries(datetime(2024, 3, 1, 6, 0), datetime(2024, 3, 1, 22, 0))
+    line1 = _shifts_from_candidates(
+        [(datetime(2024, 3, 1, 6, 0), 100.0), (datetime(2024, 3, 1, 14, 0), 150.0), (datetime(2024, 3, 1, 22, 0), 220.0)],
+        boundaries)
+    line2 = _shifts_from_candidates(
+        [(datetime(2024, 3, 1, 6, 0), 0.0), (datetime(2024, 3, 1, 14, 0), 40.0), (datetime(2024, 3, 1, 22, 0), 90.0)],
+        boundaries)
+    result = combine_line_shifts([line1, line2])
+
+    assert result["has_gap"] is False
+    by_ca = {c["ca"]: c for c in result["by_ca"]}
+    assert by_ca[1]["value"] == 90  # (150-100) + (40-0)
+    assert by_ca[2]["value"] == 120  # (220-150) + (90-40)
+    assert result["total_cans"] == 210
+
+
+def test_combine_line_shifts_nulls_ca_when_any_single_line_has_gap():
+    """1 trong 2 dây bị data_gap ở 1 ca -> TOÀN BỘ ca đó phải trả None (không cộng 3 dây còn lại
+    rồi lờ đi dây thiếu, tránh báo thiếu sản lượng mà không ai biết)."""
+    boundaries = shift_boundaries(datetime(2024, 3, 1, 6, 0), datetime(2024, 3, 1, 22, 0))
+    line_ok = _shifts_from_candidates(
+        [(datetime(2024, 3, 1, 6, 0), 100.0), (datetime(2024, 3, 1, 14, 0), 150.0), (datetime(2024, 3, 1, 22, 0), 220.0)],
+        boundaries)
+    line_gap = _shifts_from_candidates(
+        [(datetime(2022, 1, 1, 0, 0), 5.0), (datetime(2024, 3, 1, 14, 0), 40.0), (datetime(2024, 3, 1, 22, 0), 90.0)],
+        boundaries)
+    result = combine_line_shifts([line_ok, line_gap])
+
+    by_ca = {c["ca"]: c for c in result["by_ca"]}
+    assert by_ca[1]["data_gap"] is True
+    assert by_ca[1]["value"] == 0  # không cộng dồn số của ca bị gap
+    assert by_ca[2]["data_gap"] is False
+    assert by_ca[2]["value"] == 120  # (220-150) + (90-40), dây gap không ảnh hưởng ca khác
+    assert result["has_gap"] is True
+    assert result["total_cans"] == 120  # chỉ cộng ca đáng tin
+
+
+def test_resolve_field_mapping_table_raises_when_fields_missing():
+    mapping = {k: _FakeMapping("30K_Realtime") for k in list(FIELD_TYPES)[:-1]}  # thiếu 1 field
+    with pytest.raises(DomainError):
+        resolve_field_mapping_table(mapping)
+
+
+def test_resolve_field_mapping_table_raises_when_multiple_tables():
+    mapping = {k: _FakeMapping("30K_Realtime") for k in FIELD_TYPES}
+    mapping["last_update"] = _FakeMapping("Other_Table")
+    with pytest.raises(DomainError):
+        resolve_field_mapping_table(mapping)
+
+
+def test_resolve_field_mapping_table_returns_shared_table():
+    mapping = {k: _FakeMapping("30K_Realtime") for k in FIELD_TYPES}
+    assert resolve_field_mapping_table(mapping) == "30K_Realtime"
+
+
+def test_cast_bool_int_float_datetime_and_none():
+    assert _cast("machine_running", 1) is True
+    assert _cast("total_can", 42.0) == 42
+    assert _cast("production_flow", 3) == 3.0
+    assert _cast("last_update", datetime(2026, 1, 1, 10, 0)) == "2026-01-01T10:00:00"
+    assert _cast("machine_running", None) is None

@@ -549,12 +549,14 @@ def get_brewhouse_realtime(db: Session) -> dict:
     """Trạng thái tức thời TOÀN BỘ thiết bị hệ nấu (nồi gạo + 2 dây nấu) — bước hiện tại, nhiệt
     độ, thể tích, đang chạy mẻ nào."""
     from . import brewhouse_external
+    from . import scada_mapping as scada_mapping_svc
     r = brewhouse_external.brewhouse_overview(db)
     if not r.get("available"):
         return {"available": False}
+    names = scada_mapping_svc.equipment_names(db, "dm", brewhouse_external.DOMAIN)
     equipment = []
     for eq_id, s in r["equipment"].items():
-        equipment.append({"equipment_name": brewhouse_external.EQUIPMENT_NAMES.get(int(eq_id)),
+        equipment.append({"equipment_name": names.get(int(eq_id)),
                           "step": s.get("step"), "eop_state_label": s.get("eop_state_label"),
                           "ba_year": s.get("ba_year"), "ba_order_no": s.get("ba_order_no"),
                           "ba_batch_no": s.get("ba_batch_no"), "temp_actual": s.get("temp_actual"),
