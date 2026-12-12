@@ -13,7 +13,7 @@ import os
 import tempfile
 
 _TMP = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-os.environ["MES_DATABASE_URL"] = f"sqlite:///{_TMP.name}"
+os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{_TMP.name}"
 os.environ["MES_DEV_HEADER_AUTH"] = "0"
 os.environ["MES_RL_ENABLED"] = "0"
 os.environ["MES_ADMIN_PASSWORD"] = "AdminTest123"
@@ -229,6 +229,34 @@ def test_trace_by_lot_code_multiple_rows_does_not_crash(client, admin_h, thukho_
     assert fwd.json()["id"] != child_id
     child_codes = [c["id"] for c in fwd.json().get("children", [])]
     assert child_id in child_codes
+
+
+def test_trace_by_lot_code_bounced_between_warehouses_not_ambiguous(client, admin_h, thukho_h):
+    """Lô CHUYỂN QUA LẠI giữa 2 kho (công ty -> phân xưởng -> công ty) tạo 2 cạnh split/transfer
+    NGƯỢC CHIỀU nhau giữa đúng 2 dòng — bản lọc cũ của find_node() (chỉ loại "dòng là đích của 1
+    cạnh") xóa sạch CẢ HAI dòng (cả hai đều từng là đích ở 1 chiều), `or matches` khôi phục lại
+    nguyên 2 dòng rồi raise AmbiguousNodeError SAI, dù đây chỉ là 1 lô vật lý duy nhất (phát hiện
+    qua audit cuongpx 2026-12-09, đo trên prod: 51/118 mã lô bị chặn 409 oan vì đúng kịch bản
+    này). find_node() mới phải nhận ra 2 dòng cùng 1 thành phần liên thông -> KHÔNG raise, resolve
+    về dòng tạo sớm nhất (lot_id gốc)."""
+    mat_id = _create_material(client, admin_h, "REUSE-BOUNCE01")
+    lot_id = _receive(client, thukho_h, mat_id, "LOT-BOUNCE-01", 100)
+    r1 = _transfer(client, thukho_h, lot_id, 40, "Kho phân xưởng")
+    child_id = r1["lot_id"]
+    assert child_id != lot_id
+
+    # Chuyển HẾT 40 ở Kho phân xưởng VỀ LẠI Kho công ty, nơi dòng gốc (lot_id, còn 60) vẫn tồn
+    # tại -> gộp vào đúng dòng gốc đó (mirror test_full_remaining_transfer_into_existing_sibling_
+    # merges), sinh cạnh split/transfer THEO CHIỀU NGƯỢC LẠI (child_id -> lot_id).
+    r2 = _transfer(client, thukho_h, child_id, 40, "Kho công ty")
+    assert r2["lot_id"] == lot_id
+
+    parent = _lot(client, admin_h, lot_id)
+    assert parent["quantity"] == pytest.approx(100)
+
+    fwd = client.get("/api/trace/forward", headers=admin_h, params={"code": "LOT-BOUNCE-01"})
+    assert fwd.status_code == 200, fwd.text
+    assert fwd.json()["id"] == lot_id
 
 
 def test_trace_by_lot_code_unrelated_duplicate_across_years_is_ambiguous(client, admin_h, thukho_h):

@@ -324,23 +324,49 @@ def find_node(db: Session, code: str) -> Optional[tuple]:
     gốc luôn đầy đủ (đúng nguồn nhập), Truy xuôi từ dòng gốc cũng đầy đủ (đi qua đúng cạnh split
     để tiếp tục vào mọi dòng con ở kho khác) — không dòng nào khác cho kết quả đầy đủ hơn.
 
-    Lọc split/transfer ở trên CHỈ giải quyết trùng mã GIỮA các dòng CÙNG 1 lần tách kho (cùng lô
-    gốc). Nếu sau khi lọc vẫn còn >1 dòng — tức 2+ lô THẬT SỰ KHÔNG LIÊN QUAN tình cờ trùng mã
-    (VD trùng giữa các năm khác nhau, lot_code chỉ unique theo lot_year+location, xem
-    models/materials.py::uq_material_lot_year_code_location) — KHÔNG được đoán đại 1 dòng: raise
-    AmbiguousNodeError kèm đủ ứng viên để người gọi (router/UI, hoặc Trợ lý AI) tự chọn đúng, vì
-    đây chính xác là tình huống rủi ro nhất (thu hồi/truy xuất nhầm lô khác năm, audit 2026-12,
-    lỗi #4 "ultrareview": "matches[0] không có ORDER BY, dừng ở loại node đầu tiên khớp")."""
+    Lọc split/transfer ở trên dựng đồ thị VÔ HƯỚNG nối các dòng khớp mã bằng cạnh split/transfer
+    (không chỉ loại "dòng là đích" như bản cũ) rồi gộp thành phần liên thông (Union-Find) — cùng
+    1 lô vật lý CHUYỂN QUA LẠI nhiều kho (A→B rồi B→A) khiến MỌI dòng đều từng là đích của 1 cạnh
+    nào đó, bản lọc cũ (chỉ loại "dòng là đích") xóa sạch hết rồi `or matches` khôi phục lại
+    NGUYÊN danh sách — vẫn >1 dòng nên raise AmbiguousNodeError SAI cho lô hoàn toàn liên quan,
+    không phải trùng mã thật (phát hiện qua audit cuongpx 2026-12-09, đo trên dữ liệu prod: 51/118
+    mã lô bị chặn 409 oan, tất cả đều cùng vật tư, chỉ là lô tách/điều chuyển qua lại giữa kho).
+    Nếu TOÀN BỘ dòng khớp mã rơi vào CÙNG 1 thành phần liên thông — tức luôn LÀ 1 lô vật lý dù đã
+    tách/điều chuyển bao nhiêu lần — chọn dòng tạo SỚM NHẤT (created_at nhỏ nhất) làm gốc, không
+    raise. Chỉ khi có >=2 thành phần liên thông TÁCH BIỆT (không có cạnh nào nối chúng) mới thật
+    sự là 2+ lô KHÔNG LIÊN QUAN tình cờ trùng mã (VD trùng giữa các năm khác nhau, lot_code chỉ
+    unique theo lot_year+location, xem models/materials.py::uq_material_lot_year_code_location) —
+    KHÔNG được đoán đại 1 dòng: raise AmbiguousNodeError kèm đủ ứng viên để người gọi (router/UI,
+    hoặc Trợ lý AI) tự chọn đúng, vì đây chính xác là tình huống rủi ro nhất (thu hồi/truy xuất
+    nhầm lô khác năm, audit 2026-12, lỗi #4 "ultrareview": "matches[0] không có ORDER BY, dừng ở
+    loại node đầu tiên khớp")."""
     for node_type in FIND_NODE_ORDER:
         model, pk_attr, code_attr = NODE_REGISTRY[node_type]
         matches = db.execute(select(model).where(getattr(model, code_attr) == code)).scalars().all()
         if len(matches) > 1 and node_type == "lot":
-            split_targets = set(db.execute(select(GenealogyEdge.to_id).where(
+            ids = [getattr(m, pk_attr) for m in matches]
+            edges = db.execute(select(GenealogyEdge.from_id, GenealogyEdge.to_id).where(
                 GenealogyEdge.from_type == "lot", GenealogyEdge.to_type == "lot",
                 GenealogyEdge.relation == GenealogyRelation.SPLIT.value,
                 GenealogyEdge.source_event == "transfer",
-                GenealogyEdge.to_id.in_([getattr(m, pk_attr) for m in matches]))).scalars().all())
-            matches = [m for m in matches if getattr(m, pk_attr) not in split_targets] or matches
+                GenealogyEdge.from_id.in_(ids), GenealogyEdge.to_id.in_(ids))).all()
+            parent = {i: i for i in ids}
+
+            def _find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            for a, b in edges:
+                ra, rb = _find(a), _find(b)
+                if ra != rb:
+                    parent[ra] = rb
+            groups = {}
+            for i in ids:
+                groups.setdefault(_find(i), []).append(i)
+            if len(groups) == 1:
+                matches = [min(matches, key=lambda m: getattr(m, "created_at"))]
         if len(matches) > 1:
             raise AmbiguousNodeError(
                 f"Mã '{code}' khớp {len(matches)} lô khác nhau (không cùng 1 lần tách kho, thường "
