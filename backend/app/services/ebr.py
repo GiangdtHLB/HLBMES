@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import new_id, utcnow
+from ..common import lock_for_update, new_id, utcnow
 from ..errors import DomainError, PermissionError_
 from ..models.audit import AuditLog
 from ..models.auth import User as UserModel
@@ -141,10 +141,21 @@ def _hash(core: dict) -> str:
 
 
 def _reauth(db: Session, user: User, password: str) -> UserModel:
-    u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
-    if not u or not verify_password(password or "", u.password_hash):
-        raise PermissionError_("Xác thực lại thất bại: mật khẩu không đúng (yêu cầu cho chữ ký điện tử).")
-    return u
+    """Xác thực lại mật khẩu — LUÔN tra tài khoản ở database mặc định (nơi lưu app_user,
+    xem app/database.py::get_identity_db), KHÔNG dùng `db` truyền vào (có thể đang trỏ vào
+    database của nhà máy đang chọn, nơi không có bảng app_user — đa nhà máy, xác nhận người
+    dùng 2026-12-12). Tham số `db` giữ nguyên chữ ký cho tương thích lời gọi hiện có, không
+    dùng tới bên trong hàm."""
+    from ..database import SessionLocal
+    idb = SessionLocal()
+    try:
+        u = idb.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
+        if not u or not verify_password(password or "", u.password_hash):
+            raise PermissionError_("Xác thực lại thất bại: mật khẩu không đúng (yêu cầu cho chữ ký điện tử).")
+        idb.expunge(u)
+        return u
+    finally:
+        idb.close()
 
 
 def _assert_not_own_signer(db: Session, scope_id: str, user: User) -> None:
@@ -181,15 +192,15 @@ def lock(db: Session, batch: BatchExecution, user: User, password: str, reason: 
     require_perm(user, "ebr.approve")
     _reauth(db, user, password)
     _assert_not_own_signer(db, batch.batch_id, user)
-    # with_for_update(): khóa hàng ngay TRƯỚC khi check ebr_locked — tuần tự hoá đúng 2 giao dịch
-    # gần như đồng thời (VD 1 người bấm khóa thủ công đúng lúc lô thành phẩm dùng mẻ này bị khóa
-    # ở Chiết, kích hoạt cascade) trên DB có row-lock thật (SQL Server/Postgres — SQLite bỏ qua,
-    # xem UniqueConstraint(batch_id, snapshot_version) ở models/signature.py làm backstop thứ 2,
-    # 2026-09-02 audit module "Mẻ sản xuất": trước đây chỉ check-rồi-ghi kiểu Python thường, 2
-    # giao dịch race đều đọc ebr_locked=False trước khi cái nào commit xong, có thể tạo 2 snapshot
-    # cho cùng 1 mẻ dù docstring khẳng định không thể).
-    batch = db.execute(select(BatchExecution).where(
-        BatchExecution.batch_id == batch.batch_id).with_for_update()).scalar_one()
+    # lock_for_update(): khóa THẬT hàng ngay TRƯỚC khi check ebr_locked — tuần tự hoá đúng 2 giao
+    # dịch gần như đồng thời (VD 1 người bấm khóa thủ công đúng lúc lô thành phẩm dùng mẻ này bị
+    # khóa ở Chiết, kích hoạt cascade), xem UniqueConstraint(batch_id, snapshot_version) ở
+    # models/signature.py làm backstop thứ 2 (2026-09-02 audit module "Mẻ sản xuất": trước đây
+    # chỉ check-rồi-ghi kiểu Python thường, 2 giao dịch race đều đọc ebr_locked=False trước khi
+    # cái nào commit xong, có thể tạo 2 snapshot cho cùng 1 mẻ dù docstring khẳng định không
+    # thể; with_for_update() một mình không khoá gì trên SQL Server).
+    batch = db.execute(lock_for_update(select(BatchExecution).where(
+        BatchExecution.batch_id == batch.batch_id), BatchExecution)).scalar_one()
     if batch.ebr_locked:
         raise DomainError("Hồ sơ mẻ đã được khóa trước đó.")
     dossier = assemble(db, batch)
@@ -448,10 +459,10 @@ def _lock_batch_snapshot(db: Session, batch: BatchExecution, user: User, reason:
     snapshot nào đứng tên mẻ đó — mọi bằng chứng chỉ nằm gộp trong snapshot của lô TP) — yêu cầu
     người dùng 2026-09-02: "khóa ở chiết thì mặc định khóa EBR ở mẻ sản xuất được kích hoạt để
     lấy snapshot". Bỏ qua nếu mẻ ĐÃ tự khóa riêng từ trước (giữ nguyên snapshot/version gốc,
-    không ghi đè). with_for_update(): khóa hàng trước khi check — race với lock_tank() thủ công
-    trên CÙNG mẻ (xem lock())."""
-    batch = db.execute(select(BatchExecution).where(
-        BatchExecution.batch_id == batch.batch_id).with_for_update()).scalar_one()
+    không ghi đè). lock_for_update(): khóa THẬT hàng trước khi check — race với lock_tank() thủ
+    công trên CÙNG mẻ (xem lock())."""
+    batch = db.execute(lock_for_update(select(BatchExecution).where(
+        BatchExecution.batch_id == batch.batch_id), BatchExecution)).scalar_one()
     if batch.ebr_locked:
         return
     _assert_not_own_signer(db, batch.batch_id, user)
@@ -594,12 +605,12 @@ def _lock_tank_snapshot(db: Session, tank, user: User, reason: str) -> None:
     phụ trách Lên men tự bấm) VÀ cascade từ khóa lô thành phẩm ở Chiết (mirror
     _lock_batch_snapshot). Chỉ tạo ĐÚNG 1 LẦN (bỏ qua nếu tank ĐÃ khóa từ trước theo 1 trong 2
     đường) — tránh nhân bản snapshot (yêu cầu người dùng 2026-09-02: "nhiều snapshot quá sẽ gây
-    nhiễu"). with_for_update(): khóa hàng trước khi check — tuần tự hoá race giữa 2 đường (thủ
-    công vs cascade) trên CÙNG tank trên DB có row-lock thật (SQL Server/Postgres — SQLite bỏ
-    qua, có UniqueConstraint(batch_id, snapshot_version) làm backstop, xem models/signature.py)."""
+    nhiễu"). lock_for_update(): khóa THẬT hàng trước khi check — tuần tự hoá race giữa 2 đường
+    (thủ công vs cascade) trên CÙNG tank, có UniqueConstraint(batch_id, snapshot_version) làm
+    backstop, xem models/signature.py."""
     from ..models.batch_pipeline import BatchTank
-    tank = db.execute(select(BatchTank).where(
-        BatchTank.tank_id == tank.tank_id).with_for_update()).scalar_one()
+    tank = db.execute(lock_for_update(select(BatchTank).where(
+        BatchTank.tank_id == tank.tank_id), BatchTank)).scalar_one()
     if tank.locked:
         return
     _assert_not_own_signer(db, tank.tank_id, user)
@@ -695,12 +706,12 @@ def lock_filter_lot(db: Session, filter_lot_id: str, user: User, password: str, 
 
 def _lock_filter_lot_snapshot(db: Session, fl, user: User, reason: str) -> None:
     """Lõi tạo snapshot cho 1 BatchFilterLot — dùng chung cho lock_filter_lot() (thủ công) VÀ
-    cascade từ Chiết (mirror _lock_tank_snapshot). Chỉ tạo ĐÚNG 1 LẦN. with_for_update(): khóa
-    hàng trước khi check — race giữa 2 đường trên CÙNG lô lọc (2026-09-02, audit module "Mẻ sản
-    xuất")."""
+    cascade từ Chiết (mirror _lock_tank_snapshot). Chỉ tạo ĐÚNG 1 LẦN. lock_for_update(): khóa
+    THẬT hàng trước khi check — race giữa 2 đường trên CÙNG lô lọc (2026-09-02, audit module "Mẻ
+    sản xuất")."""
     from ..models.batch_pipeline import BatchFilterLot
-    fl = db.execute(select(BatchFilterLot).where(
-        BatchFilterLot.filter_lot_id == fl.filter_lot_id).with_for_update()).scalar_one()
+    fl = db.execute(lock_for_update(select(BatchFilterLot).where(
+        BatchFilterLot.filter_lot_id == fl.filter_lot_id), BatchFilterLot)).scalar_one()
     if fl.locked:
         return
     _assert_not_own_signer(db, fl.filter_lot_id, user)
@@ -759,12 +770,12 @@ def lock_pack_lot(db: Session, pack_lot_id: str, user: User, password: str, reas
     from ..models.batch_pipeline import BatchPackLot
     require_perm(user, "ebr.approve")
     _reauth(db, user, password)
-    # with_for_update(): khóa hàng BatchPackLot trước khi check còn snapshot hay không — race
-    # giữa 2 người cùng bấm khóa 1 lô thành phẩm gần như đồng thời (2026-09-02, audit module
+    # lock_for_update(): khóa THẬT hàng BatchPackLot trước khi check còn snapshot hay không —
+    # race giữa 2 người cùng bấm khóa 1 lô thành phẩm gần như đồng thời (2026-09-02, audit module
     # "Mẻ sản xuất"). Race giữa cascade (từ đây) và lock_tank/lock_filter_lot thủ công trên CÙNG
     # tank/lô lọc đã tuần tự hoá riêng ở _lock_tank_snapshot/_lock_filter_lot_snapshot.
-    db.execute(select(BatchPackLot).where(
-        BatchPackLot.pack_lot_id == pack_lot_id).with_for_update()).scalar_one()
+    db.execute(lock_for_update(select(BatchPackLot).where(
+        BatchPackLot.pack_lot_id == pack_lot_id), BatchPackLot)).scalar_one()
     last = db.execute(select(EBRSnapshot).where(EBRSnapshot.batch_id == pack_lot_id)
                       .order_by(EBRSnapshot.snapshot_version.desc())).scalars().first()
     if last:

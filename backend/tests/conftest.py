@@ -1,5 +1,12 @@
 """Cô lập DB giữa các test file.
 
+Quy ước `MES_TEST_DATABASE_URL` (rà soát cuongpx 2026-12-09): mỗi file test tự set
+`os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{{_TMP.name}}"`
+(KHÔNG gán thẳng) — nếu người gọi pytest đã export MES_TEST_DATABASE_URL (vd trỏ CSDL SQL
+Server thật để gate) thì TẤT CẢ các file tự nguyện dùng đúng CSDL đó thay vì tự tạo sqlite tempfile
+riêng, không cần chép file/xoá dòng thủ công như trước. Không export biến này thì hành vi giữ
+nguyên y hệt cũ (mỗi file 1 sqlite tempfile độc lập, xem lớp cô lập sys.modules bên dưới).
+
 Mỗi file test tự tạo tempfile DB riêng và set MES_DATABASE_URL trước khi
 `from app.main import app` (xem đầu mỗi file test_stage_*.py, test_smoke.py...),
 với ý định mỗi file có 1 DB độc lập. Nhưng có 2 lớp cache khiến ý định đó không

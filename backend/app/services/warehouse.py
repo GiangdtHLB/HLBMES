@@ -8,7 +8,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import GenealogyRelation, LotStatus, Role, execute_in_chunks, new_id, utcnow
+from ..common import GenealogyRelation, LotStatus, Role, execute_in_chunks, lock_for_update, new_id, utcnow
 from ..errors import DomainError, NotFoundError, PermissionError_
 from ..models.batch_pipeline import (BatchFilterLot, BatchFilterLotMaterialUsage, BatchFilterOrder, BatchPackLot,
                                      BatchPackLotMaterialUsage)
@@ -229,12 +229,11 @@ def receive(db: Session, payload: dict, user: User) -> dict:
     # _transfer_lot — nhập kho trùng mã ở kho KHÁC là trường hợp hiếm nhưng vẫn phải nhất quán).
     lot = None
     if lot_code:
-        # with_for_update(): khóa hàng ngay TRƯỚC khi đọc lot.quantity để cộng dồn — 2 request
-        # nhập cùng lô gần như đồng thời (VD import Excel song song) có thể cùng đọc quantity cũ
-        # (2026-09-03, audit Kho công ty/phân xưởng).
-        siblings = db.execute(select(MaterialLot).where(
-            MaterialLot.lot_year == year, MaterialLot.lot_code == lot_code)
-            .with_for_update()).scalars().all()
+        # lock_for_update(): khóa THẬT hàng ngay TRƯỚC khi đọc lot.quantity để cộng dồn — 2
+        # request nhập cùng lô gần như đồng thời (VD import Excel song song) có thể cùng đọc
+        # quantity cũ (2026-09-03, audit Kho công ty/phân xưởng).
+        siblings = db.execute(lock_for_update(select(MaterialLot).where(
+            MaterialLot.lot_year == year, MaterialLot.lot_code == lot_code), MaterialLot)).scalars().all()
         for s in siblings:
             if s.material_id != material_id:
                 raise DomainError(f"Mã lô '{lot_code}' đã dùng cho vật tư khác trong năm {year} — "
@@ -677,10 +676,9 @@ def _transfer_lot(db: Session, lot_id: str, quantity: float, location_to: str, u
     if quantity <= 0 or quantity > lot.quantity + 1e-6:
         raise DomainError(f"Số lượng chuyển không hợp lệ (tồn {lot.quantity} {lot.uom}).")
     loc_from = lot.location
-    sibling = db.execute(select(MaterialLot).where(
+    sibling = db.execute(lock_for_update(select(MaterialLot).where(
         MaterialLot.lot_year == lot.lot_year, MaterialLot.lot_code == lot.lot_code,
-        MaterialLot.location == location_to, MaterialLot.lot_id != lot.lot_id)
-        .with_for_update()).scalar_one_or_none()
+        MaterialLot.location == location_to, MaterialLot.lot_id != lot.lot_id), MaterialLot)).scalar_one_or_none()
     edge = None
     if sibling is None and quantity >= lot.quantity - 1e-6:
         # Không có dòng anh em ở kho đích + chuyển hết tồn -> đổi vị trí NGUYÊN dòng, không tách.
@@ -1782,15 +1780,15 @@ def _lot(db, lot_id):
 
 
 def _lock_lot(db, lot_id):
-    """Mirror _lot() nhưng khóa hàng (SELECT ... FOR UPDATE) — dùng để đọc lô TRƯỚC khi kiểm tra
-    quyền/trạng thái/tồn (early validation). with_for_update() KHÔNG có tác dụng thật trên dialect
-    SQL Server của SQLAlchemy (MSSQLCompiler.for_update_clause() luôn trả chuỗi rỗng — xác nhận
-    bằng cách compile thử câu lệnh dưới 2 dialect) nên hàm này KHÔNG còn là nơi đảm bảo an toàn
-    đồng thời cho quantity — việc đó nay do _adjust_lot_quantity_atomic() đảm nhiệm bằng 1 UPDATE
+    """Mirror _lot() nhưng khóa hàng THẬT (lock_for_update — WITH (UPDLOCK, ROWLOCK) trên MSSQL,
+    xem common.py::lock_for_update) — dùng để đọc lô TRƯỚC khi kiểm tra quyền/trạng thái/tồn
+    (early validation) VÀ trước khi ghi trực tiếp các cột khác quantity (VD lot.location ở
+    transfer() — xem sự cố production 2026-12-12, with_for_update() một mình không khoá gì trên
+    SQL Server). Riêng phần ghi quantity do _adjust_lot_quantity_atomic() đảm nhiệm bằng 1 UPDATE
     nguyên tử ngay trên CSDL (rà soát 2026-12, lỗi #1: "hai người cấp cùng lúc 30kg cho mẻ A và
-    mẻ B, lô hiện 70kg dù đã xuất 60kg"). Vẫn giữ tên/chỗ gọi cũ vì phần đọc-để-kiểm-tra
-    (status/location/quyền) không đổi — chỉ phần ghi quantity mới chuyển sang hàm atomic."""
-    lot = db.execute(select(MaterialLot).where(MaterialLot.lot_id == lot_id).with_for_update()).scalar_one_or_none()
+    mẻ B, lô hiện 70kg dù đã xuất 60kg") — không phụ thuộc khóa SELECT ở đây."""
+    lot = db.execute(lock_for_update(select(MaterialLot).where(
+        MaterialLot.lot_id == lot_id), MaterialLot)).scalar_one_or_none()
     if not lot:
         raise NotFoundError("Lô không tồn tại.")
     return lot
@@ -4092,8 +4090,8 @@ def post_count(db: Session, count_id: str, user: User) -> dict:
         diff = round(line.counted_qty - line.system_qty, 4)
         if diff == 0:
             continue
-        lot = db.execute(select(MaterialLot).where(
-            MaterialLot.lot_id == line.lot_id).with_for_update()).scalar_one_or_none()
+        lot = db.execute(lock_for_update(select(MaterialLot).where(
+            MaterialLot.lot_id == line.lot_id), MaterialLot)).scalar_one_or_none()
         if not lot:
             continue
         # system_qty chỉ là ảnh chụp tồn lúc TẠO phiếu (create_count) — không khóa lô trong suốt
@@ -4188,8 +4186,8 @@ def undo_count(db: Session, count_id: str, user: User) -> dict:
         diff = round(line.counted_qty - line.system_qty, 4)
         if diff == 0:
             continue
-        lot = db.execute(select(MaterialLot).where(
-            MaterialLot.lot_id == line.lot_id).with_for_update()).scalar_one_or_none()
+        lot = db.execute(lock_for_update(select(MaterialLot).where(
+            MaterialLot.lot_id == line.lot_id), MaterialLot)).scalar_one_or_none()
         if not lot:
             continue
         # Chặn nếu có phiếu nhập/xuất/điều chuyển THẬT nào xảy ra SAU khi chốt phiếu kiểm kê

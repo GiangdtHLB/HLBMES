@@ -62,6 +62,23 @@ def execute_in_chunks(db, stmt_for, values, scalars: bool = False) -> list:
     return out
 
 
+def lock_for_update(stmt, model):
+    """SELECT ... khoá đúng 1 hàng thật trước khi đọc-sửa-ghi, an toàn trên CẢ 3 dialect
+    (sqlite/postgresql/mssql) — dùng cho MỌI chỗ chặn 2 request cùng duyệt/sửa 1 dòng
+    (double-submit, bấm lại khi request trước đang chậm).
+
+    `with_for_update()` MỘT MÌNH là đủ cho postgresql (biên dịch `FOR UPDATE`) và vô hại trên
+    sqlite (không đổi gì — sqlite khoá cả file), NHƯNG trên SQL Server, SQLAlchemy KHÔNG tự
+    thêm hint khoá hàng nào cho dialect này — `with_for_update()` biên dịch ra một SELECT
+    hoàn toàn bình thường, KHÔNG khoá gì cả. Đây chính là nguyên nhân lỗi "Duyệt nhập kho TP"
+    chạy trùng sinh pallet "ma" gây sự cố production 2026-12-12 (release_pack_lot_allocation
+    dựa độc lập vào with_for_update() để chặn duyệt trùng, tưởng đã khoá nhưng trên MSSQL thì
+    không). Phải tự thêm table hint `WITH (UPDLOCK, ROWLOCK)` qua with_hint(..., dialect_name=
+    "mssql") — SQLAlchemy chỉ áp dụng hint này khi compile cho đúng dialect "mssql", hoàn toàn
+    không ảnh hưởng sqlite/postgresql."""
+    return stmt.with_for_update().with_hint(model, "WITH (UPDLOCK, ROWLOCK)", "mssql")
+
+
 def resolve_years(years):
     """Chuẩn hoá tham số lọc năm cho các list-endpoint mã/số hiệu theo năm (mã nấu, lệnh
     nấu, lô lên men, lệnh lọc, mã lọc, mã chiết) — cho phép chọn 1 năm hoặc 2 năm LIÊN TIẾP.

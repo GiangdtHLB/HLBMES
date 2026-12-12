@@ -1,11 +1,11 @@
 """WMS thành phẩm: build pallet (gồm case), putaway/move/ship theo vị trí, tồn theo
 vị trí, phân giải barcode pallet/case (cho đầu đọc cầm tay / kiosk)."""
 
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import new_id, utcnow
+from ..common import lock_for_update, new_id, utcnow
 from ..errors import DomainError, NotFoundError
 from ..models.master import FinishedProduct
 from ..models.wms import Case, Pallet, WmsLocation
@@ -197,7 +197,13 @@ def build_pallet(db: Session, payload: dict, user: User) -> Pallet:
     return pallet
 
 
-def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual") -> Pallet:
+# SQL Server giới hạn 2100 THAM SỐ BIND/câu lệnh (xem _IN_CHUNK ở trên) — wms_case có 7 cột/
+# dòng, 290 dòng/lệnh chừa dư margin cho dưới giới hạn đó.
+_CASE_INSERT_CHUNK = 290
+
+
+def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual",
+                   record_build_audit: bool = True) -> Pallet:
     """Lõi tạo pallet, KHÔNG check quyền — dùng chung cho build_pallet() (thao tác tay, tự
     check warehouse.receive) và release_pack_lot_to_wms() (services/batch_pipeline.py, đã tự
     check production.release_to_wms — không bắt người duyệt nhập kho từ Mẻ sản xuất phải có
@@ -225,7 +231,20 @@ def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual"
     ngày khiến xác suất trùng ở quy mô ~150-500 pallet/ngày lên tới 16-85%, theo nghịch lý ngày
     sinh nhật) — không loại bỏ hoàn toàn khả năng trùng (vẫn còn `unique=True` ở DB chặn đúng),
     chỉ giảm xuống mức không đáng kể (~0,003% ở 500 pallet/ngày) để all-or-nothing ở trên hiếm
-    khi thật sự phải kích hoạt."""
+    khi thật sự phải kích hoạt.
+
+    HIỆU NĂNG (sự cố production 2026-12-06/12, release 5.400 thùng/54 pallet mất 24-79 giây,
+    giữ giao dịch quá lâu -> khoá bận -> deadlock chéo ở audit.py): wms_case được chèn THEO LÔ
+    bằng `db.execute(insert(Case), [...])` (executemany 1 lệnh/mẻ ≤ _CASE_INSERT_CHUNK dòng)
+    thay vì 1 `db.add()` + 1 round-trip cho MỖI thùng — mỗi pallet trước đây là N lệnh INSERT
+    riêng (N = số thùng/pallet), nay chỉ còn ceil(N/_CASE_INSERT_CHUNK) lệnh.
+
+    `record_build_audit=False` khi gọi TỪ VÒNG LẶP release (release_pack_lot_allocation) — nơi
+    gọi đã tự ghi GỘP 1 dòng audit duy nhất cho CẢ lần release (action="release_pack_allocation",
+    kèm đủ pallet_codes), nên bỏ audit riêng cho từng pallet trong luồng đó để giảm số lần lấy
+    khoá CSDL tuần tự (_acquire_db_lock, xem audit.py) — mỗi lần ghi audit là 1 lần khoá/UNLOCK
+    toàn cục, 54 lần/release là chính nguyên nhân giữ giao dịch lâu. Mặc định vẫn True cho
+    build_pallet() (đóng pallet thủ công — đây là audit DUY NHẤT của pallet đó, không được bỏ)."""
     n = int(payload.get("case_count", 0) or 0)
     upc = int(payload.get("units_per_case", 24) or 24)
     if n <= 0:
@@ -239,11 +258,18 @@ def _build_pallet(db: Session, payload: dict, user: User, source: str = "manual"
                     created_by=user.username, created_at=utcnow())
     db.add(pallet)
     db.flush()
-    for i in range(1, n + 1):
-        db.add(Case(case_id=new_id(), case_code=f"CS-{stamp}-{i:03d}", pallet_id=pallet.pallet_id,
-                    product=payload.get("product"), units=upc, lot_code=payload.get("lot_code")))
-    record_audit(db, entity_type="pallet", entity_id=pallet.pallet_id, action="build", actor=user,
-                 after={"pallet_code": pallet.pallet_code, "cases": n, "units": n * upc, "source": source})
+    now = utcnow()
+    case_rows = [
+        {"case_id": new_id(), "case_code": f"CS-{stamp}-{i:03d}", "pallet_id": pallet.pallet_id,
+         "product": payload.get("product"), "units": upc, "lot_code": payload.get("lot_code"),
+         "created_at": now}
+        for i in range(1, n + 1)
+    ]
+    for i in range(0, len(case_rows), _CASE_INSERT_CHUNK):
+        db.execute(insert(Case), case_rows[i:i + _CASE_INSERT_CHUNK])
+    if record_build_audit:
+        record_audit(db, entity_type="pallet", entity_id=pallet.pallet_id, action="build", actor=user,
+                     after={"pallet_code": pallet.pallet_code, "cases": n, "units": n * upc, "source": source})
     db.flush()
     return pallet
 
@@ -262,12 +288,14 @@ def putaway(db: Session, pallet_id: str, loc_id: str, user: User) -> dict:
         raise NotFoundError("Pallet không tồn tại.")
     if p.status == "shipped":
         raise DomainError("Pallet đã xuất — không thể cất.")
-    # with_for_update(): khóa dòng VỊ TRÍ TRƯỚC khi đếm "đã dùng" cho _capacity_ok() — 2 thủ kho
-    # cất 2 pallet khác nhau vào CÙNG 1 vị trí còn đúng 1 chỗ trống gần như đồng thời có thể cùng
-    # đọc used < capacity là True trước khi bên kia commit, cả 2 cùng qua được kiểm tra rồi cùng
-    # ghi location_id — vị trí vượt sức chứa khai báo (audit rủi ro 2026-10-04, cùng lớp race đã
-    # sửa cho lot.quantity ở warehouse.py/batches.py::consume_lot). Giữ khóa xuyên suốt tới commit.
-    loc = db.execute(select(WmsLocation).where(WmsLocation.loc_id == loc_id).with_for_update()).scalar_one_or_none()
+    # lock_for_update(): khóa THẬT dòng VỊ TRÍ TRƯỚC khi đếm "đã dùng" cho _capacity_ok() — 2 thủ
+    # kho cất 2 pallet khác nhau vào CÙNG 1 vị trí còn đúng 1 chỗ trống gần như đồng thời có thể
+    # cùng đọc used < capacity là True trước khi bên kia commit, cả 2 cùng qua được kiểm tra rồi
+    # cùng ghi location_id — vị trí vượt sức chứa khai báo (audit rủi ro 2026-10-04, cùng lớp
+    # race đã sửa cho lot.quantity ở warehouse.py/batches.py::consume_lot). Giữ khóa xuyên suốt
+    # tới commit.
+    loc = db.execute(lock_for_update(select(WmsLocation).where(
+        WmsLocation.loc_id == loc_id), WmsLocation)).scalar_one_or_none()
     if not loc:
         raise NotFoundError("Vị trí không tồn tại.")
     if not _capacity_ok(db, loc, exclude_pallet=pallet_id):
@@ -283,12 +311,13 @@ def putaway(db: Session, pallet_id: str, loc_id: str, user: User) -> dict:
 
 def ship(db: Session, pallet_id: str, user: User) -> dict:
     require_perm(user, "warehouse.issue")
-    # with_for_update(): khóa dòng PALLET TRƯỚC khi đọc/kiểm tra status — bấm nhanh 2 lần nút
-    # "Xuất" (double-click/mạng chậm) trên CÙNG pallet gần như đồng thời có thể cùng đọc
+    # lock_for_update(): khóa THẬT dòng PALLET TRƯỚC khi đọc/kiểm tra status — bấm nhanh 2 lần
+    # nút "Xuất" (double-click/mạng chậm) trên CÙNG pallet gần như đồng thời có thể cùng đọc
     # status="stored" trước khi bên kia kịp ghi "shipped", cả 2 cùng qua được kiểm tra rồi cùng
     # ghi đè shipped_at + tạo 2 bản ghi audit "ship" trùng (audit rủi ro 2026-10-04, cùng lớp
     # race đã sửa ở putaway()/batches.py::consume_lot).
-    p = db.execute(select(Pallet).where(Pallet.pallet_id == pallet_id).with_for_update()).scalar_one_or_none()
+    p = db.execute(lock_for_update(select(Pallet).where(
+        Pallet.pallet_id == pallet_id), Pallet)).scalar_one_or_none()
     if not p:
         raise NotFoundError("Pallet không tồn tại.")
     if p.status == "shipped":

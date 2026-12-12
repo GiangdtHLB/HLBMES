@@ -8,7 +8,7 @@ import tempfile
 
 # Đặt DB tạm TRƯỚC khi import app (engine khởi tạo lúc import).
 _TMP = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-os.environ["MES_DATABASE_URL"] = f"sqlite:///{_TMP.name}"
+os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{_TMP.name}"
 os.environ["MES_DEV_HEADER_AUTH"] = "0"
 os.environ["MES_RL_ENABLED"] = "0"   # tắt rate-limit để test đăng nhập nhiều lần
 os.environ["MES_ADMIN_PASSWORD"] = "AdminTest123"   # admin không bị cờ buộc-đổi-lần-đầu
