@@ -11,10 +11,11 @@ from fastapi import FastAPI, Request
 from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import OperationalError
 
 from .config import APP_NAME, CORS_ORIGINS, FRONTEND_DIR, HSTS, SITE_LABEL
 from .database import init_db
-from .errors import AmbiguousNodeError, DomainError, NotFoundError, PermissionError_
+from .errors import AmbiguousNodeError, DomainError, NotFoundError, PermissionError_, ServiceBusyError
 from . import metrics_prom
 from .logging_config import configure_logging, get_logger, request_id_var
 from .ratelimit import check_rate_limit
@@ -183,6 +184,21 @@ async def _perm(_: Request, exc: PermissionError_):
 async def _ambiguous_node(_: Request, exc: AmbiguousNodeError):
     return JSONResponse(status_code=409,
                         content={"detail": str(exc), "ambiguous": True, "candidates": exc.candidates})
+
+
+@app.exception_handler(ServiceBusyError)
+async def _service_busy(_: Request, exc: ServiceBusyError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(OperationalError)
+async def _db_operational_error(_: Request, exc: OperationalError):
+    """OperationalError (SQLAlchemy) = lỗi TẦNG CSDL không phải lỗi lập trình — đúng loại lỗi
+    sinh ra khi câu lệnh bị huỷ do timeout/khoá bận (xem database.py::_attach_mssql_timeouts,
+    sự cố production 2026-12-06/12). KHÔNG để lộ 500 trần — client nên thử lại sau vài giây,
+    không phải 1 lỗi hệ thống cần báo lập trình viên."""
+    return JSONResponse(status_code=503, content={
+        "detail": "CSDL đang bận hoặc câu lệnh bị khoá quá lâu, vui lòng thử lại sau vài giây."})
 
 
 # ---- Routers ----

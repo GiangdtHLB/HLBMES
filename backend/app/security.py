@@ -29,6 +29,11 @@ class User:
     scope_warehouse: object = "*"  # địa điểm kho: cong_ty|phan_xuong
     scope_wms_warehouse: object = "*"  # mã Kho thành phẩm (WMS) được phân, vd {"KH01"}
     must_change_password: bool = False  # đang dùng mật khẩu mặc định → buộc đổi trước khi thao tác
+    # Đa nhà máy (site_registry.py): nhà máy nào tài khoản này được CHỌN để làm việc (csv/"*"),
+    # và nhà máy đang chọn cho phiên hiện tại (None = chưa chọn, hoặc hệ thống chỉ có 1 nhà máy).
+    allowed_sites: object = "*"
+    site_id: Optional[str] = None
+    site_label: Optional[str] = None
 
 
 # ---- Ma trận quyền chi tiết (catalog) ----
@@ -171,6 +176,9 @@ def get_current_user(
                 )
             perms = "*" if (u.permissions or "").strip() == "*" else {
                 p.strip() for p in (u.permissions or "").split(",") if p.strip()}
+            from . import site_registry
+            site_id = getattr(sess, "site_id", None)
+            site_entry = site_registry.get_site(site_id) if site_id else None
             return User(username=u.username, role=u.role, full_name=u.full_name,
                         job_title=u.job_title, permissions=perms,
                         scope_lines=_parse_scope(getattr(u, "scope_lines", "*")),
@@ -178,7 +186,10 @@ def get_current_user(
                         scope_qc=_parse_scope(getattr(u, "scope_qc", "*")),
                         scope_warehouse=_parse_scope(getattr(u, "scope_warehouse", "*")),
                         scope_wms_warehouse=_parse_scope(getattr(u, "wms_warehouse_scope", "*")),
-                        must_change_password=must_change)
+                        must_change_password=must_change,
+                        allowed_sites=_parse_scope(getattr(u, "allowed_sites", "*")),
+                        site_id=site_entry.code if site_entry else None,
+                        site_label=site_entry.label if site_entry else None)
         finally:
             db.close()
     # Fallback X-User/X-Role: CHỈ khi bật cờ dev (mặc định tắt) — tránh bypass quyền.

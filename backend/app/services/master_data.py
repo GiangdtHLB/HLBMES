@@ -391,3 +391,77 @@ def update_spec_values(db: Session, product_id: str, payload: dict, user: User) 
     product.spec_json = json.dumps(values, ensure_ascii=False)
     db.commit()
     return {k: values.get(k) for k in SPEC_FIELD_KEYS}
+
+
+# ---- Đa nhà máy: đồng bộ Danh mục Nguyên vật liệu sang (các) nhà máy khác ----
+# Chỉ admin được gọi (xem routers/master.py — require_role(user, Role.ADMIN), KHÔNG dùng
+# 'master.manage' bình thường vì thao tác này ghi thẳng vào database của nhà máy KHÁC, vượt
+# ngoài phạm vi "admin tại nhà máy đang đứng" — quyết định người dùng 2026-12-12). Khớp theo
+# `code` (không phải material_id — mỗi database tự sinh id riêng, xem site_registry.py):
+# CHƯA CÓ ở nhà máy đích thì tạo mới; ĐÃ CÓ (trùng mã) thì BỎ QUA, không ghi đè — yêu cầu người
+# dùng 2026-12-13: "Mã vật tư đã có ở trong DB của nhà máy kia thì không cho đồng bộ" (đổi từ
+# hành vi ban đầu là ghi đè, tránh vô tình xoá mất dữ liệu nhà máy đích đã tự chỉnh riêng).
+# Chỉ áp dụng cho Material hôm nay (yêu cầu người dùng 2026-12-12: "chỉ áp dụng cho Nguyên vật
+# liệu, sau này thêm tiếp tôi sẽ báo") — KHÔNG kéo theo Nhóm vật tư/NCC/Chỉ tiêu QC liên quan.
+_MATERIAL_SYNC_FIELDS = ("name", "uom", "category", "stock_min", "alt_uom", "alt_uom_ratio", "usage_stages")
+
+
+def sync_materials_to_sites(db: Session, material_ids: list[str], target_site_codes: list[str],
+                             user: User) -> list[dict]:
+    from .. import site_registry
+    from ..common import new_id
+
+    if not material_ids:
+        raise DomainError("Chưa chọn vật tư nào để đồng bộ.")
+    if not target_site_codes:
+        raise DomainError("Chưa chọn nhà máy đích để đồng bộ.")
+
+    materials = db.execute(select(Material).where(Material.material_id.in_(material_ids))).scalars().all()
+    found_ids = {m.material_id for m in materials}
+    missing = set(material_ids) - found_ids
+    if missing:
+        raise NotFoundError(f"Không tìm thấy {len(missing)} vật tư đã chọn (có thể đã bị xoá).")
+
+    current_site_label = user.site_label or site_registry.default_site_code()
+    current_site_code = user.site_id or site_registry.default_site_code()
+    results = []
+    for site_code in target_site_codes:
+        entry = site_registry.get_site(site_code)
+        if not entry:
+            raise NotFoundError(f"Không tìm thấy nhà máy '{site_code}'.")
+        if site_code == current_site_code:
+            raise DomainError("Không thể đồng bộ sang chính nhà máy đang đứng.")
+
+        target_db = entry.sessionmaker()
+        created, skipped = [], []
+        try:
+            for m in materials:
+                existing = target_db.execute(select(Material).where(Material.code == m.code)).scalar_one_or_none()
+                if existing:
+                    skipped.append(m.code)
+                    continue
+                payload = {f: getattr(m, f) for f in _MATERIAL_SYNC_FIELDS}
+                payload["usage_stages"] = list(payload["usage_stages"] or [])
+                new_m = Material(material_id=new_id(), code=m.code, **payload)
+                target_db.add(new_m)
+                record_audit(target_db, entity_type="material", entity_id=new_m.material_id,
+                             action="sync_receive_create", actor=user, after={"code": m.code, **payload},
+                             reason=f"Đồng bộ từ nhà máy '{current_site_label}'")
+                created.append(m.code)
+            target_db.commit()
+        except Exception:
+            target_db.rollback()
+            raise
+        finally:
+            target_db.close()
+
+        for m in materials:
+            if m.code in skipped:
+                continue
+            record_audit(db, entity_type="material", entity_id=m.material_id, action="sync_push", actor=user,
+                         after={"target_site": site_code, "target_site_label": entry.label},
+                         reason=f"Đồng bộ sang nhà máy '{entry.label}'")
+        results.append({"site": site_code, "site_label": entry.label, "created": created, "skipped": skipped})
+
+    db.commit()
+    return results

@@ -165,6 +165,10 @@ class OpsSettingIn(BaseModel):
     session_hours: int = 8760   # thời hạn phiên đăng nhập (giờ) — xem routers/auth.py::login
     max_brewing_minutes: int = 480   # ngưỡng cảnh báo (không chặn) số phút nấu chuẩn tối đa
     filter_batch_target_l: float = 200000.0   # sản lượng chuẩn (lít) ứng 100% hiệu suất 1 mẻ lọc
+    # Tên hiển thị riêng theo nhà máy cho 2 ô Realtime ở Tổng quan — None = chưa đặt (xem
+    # models/brewing.py::OpsSetting.filling_line_label/energy_station_label).
+    filling_line_label: Optional[str] = None
+    energy_station_label: Optional[str] = None
 
 
 class OpsSettingOut(ORMModel):
@@ -188,6 +192,8 @@ class OpsSettingOut(ORMModel):
     session_hours: int = 8760
     max_brewing_minutes: int = 480
     filter_batch_target_l: float = 200000.0
+    filling_line_label: Optional[str] = None
+    energy_station_label: Optional[str] = None
     updated_by: Optional[str] = None
     updated_at: datetime
 
@@ -339,6 +345,26 @@ class MaterialOut(ORMModel):
     alt_uom: Optional[str] = None
     alt_uom_ratio: Optional[float] = None
     usage_stages: list[str] = []
+
+
+# Đa nhà máy — đồng bộ Danh mục Nguyên vật liệu sang (các) nhà máy khác (admin-only, xem
+# routers/master.py::sync_materials_to_sites + services/master_data.py). Chỉ áp dụng cho
+# Material hôm nay — yêu cầu người dùng 2026-12-12: "chỉ áp dụng cho Nguyên vật liệu, sau này
+# thêm tiếp tôi sẽ báo".
+class MaterialSyncSitesIn(BaseModel):
+    material_ids: list[str]
+    target_sites: list[str]   # mã nhà máy đích (site_registry.py), KHÔNG gồm nhà máy đang đứng
+
+
+class MaterialSyncSiteResult(BaseModel):
+    site: str
+    site_label: str
+    created: list[str]   # mã vật tư được TẠO MỚI ở nhà máy đích
+    skipped: list[str]   # mã vật tư đã có sẵn ở nhà máy đích -> BỎ QUA, không ghi đè
+
+
+class MaterialSyncSitesOut(BaseModel):
+    results: list[MaterialSyncSiteResult]
 
 
 # ---- Work Orders / Điều độ ----
@@ -1594,6 +1620,58 @@ class SqlConnectionIn(BaseModel):
     extra_params: Optional[str] = None
     purpose: Optional[str] = None
     active: bool = True
+
+
+class TxngConfigIn(BaseModel):
+    """Cấu hình kết nối Cổng thông tin Truy xuất nguồn gốc sản phẩm, hàng hóa Quốc gia — chỉ
+    admin sửa được. client_secret=None khi sửa nghĩa là giữ nguyên secret cũ (không xoá/rỗng
+    hoá, mirror SqlConnectionIn.password)."""
+    enabled: bool = False
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+    sso_url: str = "https://sso.truyxuatnguongoc.gov.vn/connect/token"
+    api_base_url: str = "https://quantri.truyxuatnguongoc.gov.vn/gwdev"
+
+
+class TxngSyncIn(BaseModel):
+    """Payload thô gửi thử 1 dịch vụ Cổng TXNG Quốc gia (Hệ thống → Tích hợp) — xem
+    services/txng_sync.py về hình dạng kỳ vọng của từng `service`."""
+    entity_id: str = "test"
+    payload: dict = {}
+
+
+class ScadaEquipmentIn(BaseModel):
+    """1 dòng khai báo thiết bị SCADA (Tích hợp › Ánh xạ SCADA) — chỉ admin sửa được. Xem
+    models/scada_mapping.py::ScadaEquipment. step_group dùng chung giữa nhiều thiết bị (vd dây
+    nấu 2 dùng lại đúng bộ nhãn bước của dây nấu 1)."""
+    site: str = "dm"
+    domain: str = "brewhouse"
+    equipment_id: int
+    name: str = Field(min_length=1)
+    step_group: str = Field(min_length=1)
+    sort_order: int = 0
+
+
+class ScadaStepLabelIn(BaseModel):
+    """1 dòng khai báo nhãn bước quy trình SCADA theo step_group — xem
+    models/scada_mapping.py::ScadaStepLabel."""
+    site: str = "dm"
+    domain: str = "brewhouse"
+    step_group: str = Field(min_length=1)
+    step_no: int
+    label: str = Field(min_length=1)
+
+
+class ScadaFieldMappingIn(BaseModel):
+    """1 dòng khai báo ánh xạ trường chuẩn MES -> bảng/cột nguồn SCADA, cho màn hình chỉ có 1
+    "thiết bị" (không cần equipment_id/step_group) — vd máy chiết 30K Realtime. Xem
+    models/scada_mapping.py::ScadaFieldMapping."""
+    site: str = "dm"
+    domain: str = "filling_30k"
+    field_key: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    source_table: str = Field(min_length=1)
+    source_column: str = Field(min_length=1)
 
 
 # ---- Danh mục chỉ tiêu chất lượng NVL ----

@@ -35,6 +35,11 @@ class User(Base):
     # csv mã Kho thành phẩm (WmsWarehouse.code, vd "KH01,KH02") hoặc "*" — chặn thao tác kho TP
     # (WMS) ngoài kho được phân, khác hẳn scope_warehouse (chỉ cong_ty/phan_xuong cho kho NVL).
     wms_warehouse_scope: Mapped[str] = mapped_column(Unicode(255), default="*")
+    # csv mã nhà máy (site_registry.py) hoặc "*" — nhà máy nào tài khoản này được chọn để làm
+    # việc (màn "chọn nhà máy" sau đăng nhập, xem routers/auth.py::list_sites/select_site).
+    # Khác hẳn scope_* ở trên (giới hạn DỮ LIỆU trong 1 database) — đây là chọn ĐÚNG DATABASE
+    # nào (mỗi nhà máy 1 database tách biệt hoàn toàn — xác nhận người dùng 2026-12-12).
+    allowed_sites: Mapped[str] = mapped_column(Unicode(255), default="*")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Buộc đổi mật khẩu lần đăng nhập đầu (admin tạo bằng mật khẩu mặc định).
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -73,3 +78,6 @@ class UserSession(Base):
     role: Mapped[str] = mapped_column(Unicode(255))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    # Nhà máy đang chọn cho phiên này (NULL = chưa chọn) — đổi được giữa chừng, không cần đăng
+    # xuất (xem routers/auth.py::select_site, app/database.py::get_db).
+    site_id: Mapped[Optional[str]] = mapped_column(Unicode(32), nullable=True, default=None)

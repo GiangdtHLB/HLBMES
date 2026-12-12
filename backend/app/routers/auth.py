@@ -9,9 +9,10 @@ from sqlalchemy.orm import Session
 
 from ..audit import record_audit
 from ..common import Role, new_id, utcnow
-from ..database import get_db
+from ..database import get_db, get_identity_db
 from ..errors import DomainError, NotFoundError, PermissionError_
 from ..models.auth import RoleTemplate, User as UserModel, UserSession
+from .. import site_registry
 from ..services import ops_setting as ops_setting_svc
 from ..security import (
     PERMISSION_CATALOG,
@@ -45,6 +46,7 @@ class CreateUserIn(BaseModel):
     scope_qc: str = "*"
     scope_warehouse: str = "*"
     wms_warehouse_scope: str = "*"
+    allowed_sites: str = "*"
 
 
 class CopyPermissionsIn(BaseModel):
@@ -65,6 +67,7 @@ class ScopeIn(BaseModel):
     scope_qc: str = "*"
     scope_warehouse: str = "*"   # cong_ty|phan_xuong|"*"
     wms_warehouse_scope: str = "*"   # csv mã Kho thành phẩm (WMS) hoặc "*"
+    allowed_sites: str = "*"   # csv mã nhà máy (site_registry.py) hoặc "*"
 
 
 class RoleTemplateIn(BaseModel):
@@ -99,6 +102,7 @@ def _profile(u: UserModel) -> dict:
             "scope_qc": getattr(u, "scope_qc", "*") or "*",
             "scope_warehouse": getattr(u, "scope_warehouse", "*") or "*",
             "wms_warehouse_scope": getattr(u, "wms_warehouse_scope", "*") or "*",
+            "allowed_sites": getattr(u, "allowed_sites", "*") or "*",
             "must_change_password": bool(getattr(u, "must_change_password", False))}
 
 
@@ -107,8 +111,36 @@ def _audit_auth(db, username, role, action, reason=None):
                  actor=User(username=username, role=role or "?"), reason=reason)
 
 
+def _allowed_site_codes(u: UserModel):
+    raw = (getattr(u, "allowed_sites", "*") or "*").strip()
+    if raw == "*":
+        return "*"
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+def _sites_for_user(u: UserModel) -> list[dict]:
+    """Nhà máy tài khoản này được chọn — lọc theo allowed_sites, GIAO với danh sách nhà máy
+    thật đang đăng ký (site_registry.py) để tránh hiện mã nhà máy đã gán nhưng chưa/không còn
+    tồn tại trên server này."""
+    allowed = _allowed_site_codes(u)
+    all_sites = site_registry.list_sites()
+    if allowed == "*":
+        return all_sites
+    return [s for s in all_sites if s["code"] in allowed]
+
+
+def _auto_select_site_if_single(sess: UserSession, u: UserModel) -> None:
+    """Tự chọn nhà máy nếu tài khoản chỉ được vào đúng 1 nhà máy — bao gồm trường hợp hệ
+    thống chỉ có 1 nhà máy (MES_SITES chưa khai): mọi tài khoản luôn chỉ có đúng 1 lựa chọn,
+    nên màn "chọn nhà máy" sẽ không bao giờ hiện ra — HÀNH VI Y HỆT trước khi có tính năng đa
+    nhà máy. Nhiều lựa chọn thật sự thì để trống, chờ gọi POST /select-site."""
+    sites = _sites_for_user(u)
+    if len(sites) == 1:
+        sess.site_id = sites[0]["code"]
+
+
 @router.post("/login")
-def login(payload: LoginIn, db: Session = Depends(get_db)):
+def login(payload: LoginIn, db: Session = Depends(get_identity_db)):
     u = db.execute(select(UserModel).where(UserModel.username == payload.username)).scalar_one_or_none()
     if not u or not u.active or not verify_password(payload.password, u.password_hash):
         _audit_auth(db, payload.username, None, "login_failed", "Sai tài khoản/mật khẩu hoặc bị khoá")
@@ -119,16 +151,19 @@ def login(payload: LoginIn, db: Session = Depends(get_db)):
     # yêu cầu người dùng 2026-10-12), KHÔNG còn cố định theo config.SESSION_HOURS — giá trị đó
     # giờ chỉ còn dùng làm mặc định lúc tạo dòng ops_setting lần đầu (xem services/ops_setting.py).
     session_hours = ops_setting_svc.get_settings(db).session_hours
-    db.add(UserSession(token=token, user_id=u.user_id, username=u.username, role=u.role,
-                       created_at=utcnow(), expires_at=utcnow() + timedelta(hours=session_hours)))
+    sess = UserSession(token=token, user_id=u.user_id, username=u.username, role=u.role,
+                       created_at=utcnow(), expires_at=utcnow() + timedelta(hours=session_hours))
+    _auto_select_site_if_single(sess, u)
+    db.add(sess)
     u.last_login_at = utcnow()
     _audit_auth(db, u.username, u.role, "login")
     db.commit()
-    return {"token": token, "user": _profile(u)}
+    return {"token": token, "user": _profile(u),
+            "sites": _sites_for_user(u), "current_site": sess.site_id}
 
 
 @router.post("/logout")
-def logout(authorization: str = Header(default=""), db: Session = Depends(get_db)):
+def logout(authorization: str = Header(default=""), db: Session = Depends(get_identity_db)):
     if authorization.startswith("Bearer "):
         sess = db.get(UserSession, authorization[7:])
         if sess:
@@ -145,7 +180,7 @@ def permission_catalog(user: User = Depends(get_current_user)):
 
 
 @router.post("/change-password")
-def change_password(payload: ChangePasswordIn, db: Session = Depends(get_db),
+def change_password(payload: ChangePasswordIn, db: Session = Depends(get_identity_db),
                     user: User = Depends(get_current_user)):
     u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
     if not u or not verify_password(payload.old_password, u.password_hash):
@@ -161,7 +196,7 @@ def change_password(payload: ChangePasswordIn, db: Session = Depends(get_db),
 
 
 @router.put("/me")
-def update_profile(payload: ProfileIn, db: Session = Depends(get_db),
+def update_profile(payload: ProfileIn, db: Session = Depends(get_identity_db),
                    user: User = Depends(get_current_user)):
     u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
     if not u:
@@ -172,16 +207,55 @@ def update_profile(payload: ProfileIn, db: Session = Depends(get_db),
 
 
 @router.get("/me")
-def me(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def me(db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
     u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
     if not u:
         raise NotFoundError("Không tìm thấy tài khoản.")
-    return _profile(u)
+    return {**_profile(u), "sites": _sites_for_user(u), "current_site": user.site_id}
+
+
+class SelectSiteIn(BaseModel):
+    site: str
+
+
+@router.get("/sites")
+def list_my_sites(db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
+    """Danh sách nhà máy tài khoản hiện tại được chọn + nhà máy đang chọn cho phiên này
+    (dùng cho màn "chọn/đổi nhà máy")."""
+    u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
+    if not u:
+        raise NotFoundError("Không tìm thấy tài khoản.")
+    return {"sites": _sites_for_user(u), "current_site": user.site_id}
+
+
+@router.post("/select-site")
+def select_site(payload: SelectSiteIn, authorization: str = Header(default=""),
+               db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
+    """Chọn/đổi nhà máy cho phiên đăng nhập hiện tại — KHÔNG cần đăng xuất lại (xem
+    app/database.py::get_db). Chỉ chọn được nhà máy nằm trong allowed_sites của tài khoản."""
+    if not authorization.startswith("Bearer "):
+        raise PermissionError_("Cần đăng nhập bằng token để đổi nhà máy.")
+    u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
+    if not u:
+        raise NotFoundError("Không tìm thấy tài khoản.")
+    allowed_codes = {s["code"] for s in _sites_for_user(u)}
+    if payload.site not in allowed_codes:
+        raise PermissionError_(f'Tài khoản không được phép chọn nhà máy "{payload.site}".')
+    sess = db.get(UserSession, authorization[7:])
+    if not sess:
+        raise PermissionError_("Phiên đăng nhập không hợp lệ.")
+    before_site = sess.site_id
+    sess.site_id = payload.site
+    record_audit(db, entity_type="auth", entity_id=u.username, action="select_site", actor=user,
+                before={"site_id": before_site}, after={"site_id": payload.site})
+    db.commit()
+    site_entry = site_registry.get_site(payload.site)
+    return {"current_site": payload.site, "site_label": site_entry.label if site_entry else payload.site}
 
 
 # ---- Quản trị tài khoản (admin) ----
 @router.get("/users")
-def list_users(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def list_users(db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     rows = db.execute(select(UserModel).order_by(UserModel.username)).scalars().all()
     return [{"username": u.username, "full_name": u.full_name, "job_title": u.job_title,
@@ -191,11 +265,12 @@ def list_users(db: Session = Depends(get_db), user: User = Depends(get_current_u
              "scope_qc": getattr(u, "scope_qc", "*") or "*",
              "scope_warehouse": getattr(u, "scope_warehouse", "*") or "*",
              "wms_warehouse_scope": getattr(u, "wms_warehouse_scope", "*") or "*",
+             "allowed_sites": getattr(u, "allowed_sites", "*") or "*",
              "active": u.active, "last_login_at": u.last_login_at} for u in rows]
 
 
 @router.post("/users", status_code=201)
-def create_user(payload: CreateUserIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def create_user(payload: CreateUserIn, db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     if payload.role not in {r.value for r in Role}:
         raise PermissionError_(f"Vai trò không hợp lệ: {payload.role}")
@@ -207,7 +282,8 @@ def create_user(payload: CreateUserIn, db: Session = Depends(get_db), user: User
                   allowed_views=payload.allowed_views, permissions=payload.permissions,
                   scope_lines=payload.scope_lines or "*", scope_areas=payload.scope_areas or "*",
                   scope_qc=payload.scope_qc or "*", scope_warehouse=payload.scope_warehouse or "*",
-                  wms_warehouse_scope=payload.wms_warehouse_scope or "*", active=True)
+                  wms_warehouse_scope=payload.wms_warehouse_scope or "*",
+                  allowed_sites=payload.allowed_sites or "*", active=True)
     db.add(u)
     record_audit(db, entity_type="auth", entity_id=u.username, action="create_user", actor=user,
                  after={"role": u.role, "scope_lines": u.scope_lines})
@@ -216,7 +292,7 @@ def create_user(payload: CreateUserIn, db: Session = Depends(get_db), user: User
 
 
 @router.put("/users/{username}/scope")
-def set_scope(username: str, payload: ScopeIn, db: Session = Depends(get_db),
+def set_scope(username: str, payload: ScopeIn, db: Session = Depends(get_identity_db),
               user: User = Depends(get_current_user)):
     """Gán/sửa phạm vi dữ liệu (line/khu vực/loại test) cho tài khoản — admin."""
     require_role(user, Role.ADMIN)
@@ -225,14 +301,17 @@ def set_scope(username: str, payload: ScopeIn, db: Session = Depends(get_db),
         raise NotFoundError("Không tìm thấy tài khoản.")
     before = {"scope_lines": u.scope_lines, "scope_areas": u.scope_areas, "scope_qc": u.scope_qc,
               "scope_warehouse": getattr(u, "scope_warehouse", "*"),
-              "wms_warehouse_scope": getattr(u, "wms_warehouse_scope", "*")}
+              "wms_warehouse_scope": getattr(u, "wms_warehouse_scope", "*"),
+              "allowed_sites": getattr(u, "allowed_sites", "*")}
     u.scope_lines = (payload.scope_lines or "*").strip() or "*"
     u.scope_areas = (payload.scope_areas or "*").strip() or "*"
     u.scope_qc = (payload.scope_qc or "*").strip() or "*"
     u.scope_warehouse = (payload.scope_warehouse or "*").strip() or "*"
     u.wms_warehouse_scope = (payload.wms_warehouse_scope or "*").strip() or "*"
+    u.allowed_sites = (payload.allowed_sites or "*").strip() or "*"
     after = {"scope_lines": u.scope_lines, "scope_areas": u.scope_areas, "scope_qc": u.scope_qc,
-             "scope_warehouse": u.scope_warehouse, "wms_warehouse_scope": u.wms_warehouse_scope}
+             "scope_warehouse": u.scope_warehouse, "wms_warehouse_scope": u.wms_warehouse_scope,
+             "allowed_sites": u.allowed_sites}
     record_audit(db, entity_type="auth", entity_id=username, action="set_scope", actor=user,
                  before=before, after=after)
     db.commit()
@@ -240,7 +319,7 @@ def set_scope(username: str, payload: ScopeIn, db: Session = Depends(get_db),
 
 
 @router.post("/users/{username}/copy-permissions")
-def copy_permissions(username: str, payload: CopyPermissionsIn, db: Session = Depends(get_db),
+def copy_permissions(username: str, payload: CopyPermissionsIn, db: Session = Depends(get_identity_db),
                      user: User = Depends(get_current_user)):
     """Copy toàn bộ hồ sơ quyền (vai trò/menu/quyền thao tác/4 chiều phạm vi dữ liệu) từ 1
     tài khoản nguồn sang tài khoản đích — admin, dùng khi 2 người làm cùng chức danh/vị trí
@@ -278,7 +357,7 @@ def copy_permissions(username: str, payload: CopyPermissionsIn, db: Session = De
 
 
 @router.put("/users/{username}")
-def edit_user(username: str, payload: EditUserIn, db: Session = Depends(get_db),
+def edit_user(username: str, payload: EditUserIn, db: Session = Depends(get_identity_db),
               user: User = Depends(get_current_user)):
     """Sửa trực tiếp họ tên/chức danh/vai trò/menu/quyền thao tác của 1 tài khoản đã tồn tại —
     admin. Không đụng tới mật khẩu, trạng thái active hay 4 chiều phạm vi dữ liệu (đã có
@@ -306,7 +385,9 @@ def edit_user(username: str, payload: EditUserIn, db: Session = Depends(get_db),
 
 @router.get("/scope-catalog")
 def scope_catalog(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Danh mục khu vực + line + loại test QC hiện hữu (cho dropdown UI gán scope)."""
+    """Danh mục khu vực + line + loại test QC hiện hữu (cho dropdown UI gán scope). Dữ liệu
+    nghiệp vụ (WorkOrder/QCParameter/ProductionLine...) — PHẢI dùng get_db (theo nhà máy đang
+    chọn), khác với mọi endpoint khác trong file này (chỉ đụng tài khoản -> get_identity_db)."""
     from ..security import SCOPE_AREAS, SCOPE_WAREHOUSE_LOCATIONS
     from ..models.workorder import WorkOrder
     from ..models.quality import QualityResult
@@ -332,11 +413,12 @@ def scope_catalog(db: Session = Depends(get_db), user: User = Depends(get_curren
     return {"areas": [{"key": k, "label": v} for k, v in SCOPE_AREAS.items()],
             "lines": lines, "qc_params": qc_params,
             "warehouse_locations": [{"key": k, "label": v} for k, v in SCOPE_WAREHOUSE_LOCATIONS.items()],
-            "wms_warehouses": []}
+            "wms_warehouses": [],
+            "sites": [{"key": s["code"], "label": s["label"]} for s in site_registry.list_sites()]}
 
 
 @router.post("/users/{username}/toggle")
-def toggle_user(username: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def toggle_user(username: str, db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     u = db.execute(select(UserModel).where(UserModel.username == username)).scalar_one_or_none()
     if not u:
@@ -360,14 +442,14 @@ def _role_template_out(t: RoleTemplate) -> dict:
 
 
 @router.get("/role-templates")
-def list_role_templates(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def list_role_templates(db: Session = Depends(get_identity_db), user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     rows = db.execute(select(RoleTemplate).order_by(RoleTemplate.name)).scalars().all()
     return [_role_template_out(t) for t in rows]
 
 
 @router.post("/role-templates", status_code=201)
-def create_role_template(payload: RoleTemplateIn, db: Session = Depends(get_db),
+def create_role_template(payload: RoleTemplateIn, db: Session = Depends(get_identity_db),
                           user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     if payload.role not in {r.value for r in Role}:
@@ -387,7 +469,7 @@ def create_role_template(payload: RoleTemplateIn, db: Session = Depends(get_db),
 
 
 @router.put("/role-templates/{role_template_id}")
-def update_role_template(role_template_id: str, payload: RoleTemplateIn, db: Session = Depends(get_db),
+def update_role_template(role_template_id: str, payload: RoleTemplateIn, db: Session = Depends(get_identity_db),
                           user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     if payload.role not in {r.value for r in Role}:
@@ -412,7 +494,7 @@ def update_role_template(role_template_id: str, payload: RoleTemplateIn, db: Ses
 
 
 @router.delete("/role-templates/{role_template_id}", status_code=204)
-def delete_role_template(role_template_id: str, db: Session = Depends(get_db),
+def delete_role_template(role_template_id: str, db: Session = Depends(get_identity_db),
                           user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     t = db.get(RoleTemplate, role_template_id)

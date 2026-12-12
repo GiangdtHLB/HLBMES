@@ -61,6 +61,7 @@ from .scheduling import ScheduleSlot
 from .wms import Case, Pallet, WmsLocation
 from .lines import ProductionLine
 from .packaging import PackagingMove, PackagingType
+from .scada_mapping import ScadaEquipment, ScadaFieldMapping, ScadaStepLabel
 from .integration_import import (  # noqa: F401
     IntegrationColumnMapping,
     IntegrationImportError,
@@ -150,4 +151,7 @@ __all__ = [
     "PackagingMove",
     "BrewhouseStepLog",
     "FillingStatusLog",
+    "ScadaEquipment",
+    "ScadaStepLabel",
+    "ScadaFieldMapping",
 ]

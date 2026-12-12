@@ -182,5 +182,13 @@ class OpsSetting(Base):
     # được 100.000 lít -> 50%). MỘT giá trị chuẩn DÙNG CHUNG cho mọi mẻ lọc (không khai riêng
     # từng mẻ/lệnh lọc — người dùng chọn phương án đơn giản nhất khi được hỏi 3 lựa chọn).
     filter_batch_target_l: Mapped[float] = mapped_column(Float, default=200000.0)
+    # Tên hiển thị RIÊNG theo nhà máy cho 2 ô "Realtime" ở dashboard Tổng quan (dây chuyền
+    # chiết + trạm điện) — trước đây hardcode "Dây chuyền 30.000 lon/giờ"/"Trạm 1250KVA + Trạm
+    # 560KVA" (của Đông Mai) ngay trong frontend, không theo nhà máy nào (yêu cầu người dùng
+    # 2026-12-13). NULL = chưa đặt tên riêng -> frontend hiện placeholder nhắc đặt tên, KHÔNG
+    # tự hiện chữ của Đông Mai. Xem migration a3f8c1d4e7b2 (backfill Đông Mai, không ảnh hưởng
+    # nhà máy mới).
+    filling_line_label: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
+    energy_station_label: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     updated_by: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
