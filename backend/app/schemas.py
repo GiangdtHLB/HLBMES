@@ -1622,24 +1622,6 @@ class SqlConnectionIn(BaseModel):
     active: bool = True
 
 
-class TxngConfigIn(BaseModel):
-    """Cấu hình kết nối Cổng thông tin Truy xuất nguồn gốc sản phẩm, hàng hóa Quốc gia — chỉ
-    admin sửa được. client_secret=None khi sửa nghĩa là giữ nguyên secret cũ (không xoá/rỗng
-    hoá, mirror SqlConnectionIn.password)."""
-    enabled: bool = False
-    client_id: Optional[str] = None
-    client_secret: Optional[str] = None
-    sso_url: str = "https://sso.truyxuatnguongoc.gov.vn/connect/token"
-    api_base_url: str = "https://quantri.truyxuatnguongoc.gov.vn/gwdev"
-
-
-class TxngSyncIn(BaseModel):
-    """Payload thô gửi thử 1 dịch vụ Cổng TXNG Quốc gia (Hệ thống → Tích hợp) — xem
-    services/txng_sync.py về hình dạng kỳ vọng của từng `service`."""
-    entity_id: str = "test"
-    payload: dict = {}
-
-
 class ScadaEquipmentIn(BaseModel):
     """1 dòng khai báo thiết bị SCADA (Tích hợp › Ánh xạ SCADA) — chỉ admin sửa được. Xem
     models/scada_mapping.py::ScadaEquipment. step_group dùng chung giữa nhiều thiết bị (vd dây
