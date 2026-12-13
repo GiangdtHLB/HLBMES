@@ -284,3 +284,31 @@ def test_trace_by_lot_code_unrelated_duplicate_across_years_is_ambiguous(client,
     assert all(c["type"] == "lot" for c in body["candidates"])
     years = {c["year"] for c in body["candidates"]}
     assert len(years) == 2  # đúng 2 năm khác nhau, không bị gộp nhầm
+
+
+def test_trace_bounced_lot_edges_with_uppercase_ids_mssql(client, admin_h, thukho_h):
+    """Prod (SQL Server): một phần genealogy_edge lưu from_id/to_id CHỮ HOA trong khi
+    material_lot.lot_id chữ thường. SQL Server so sánh không phân biệt hoa/thường nên find_node()
+    vẫn lấy được cạnh, nhưng trước đây dùng id làm khoá dict Python -> KeyError -> 500 (gate
+    2026-12-13, đo trên dữ liệu prod). Chỉ có nghĩa trên SQL Server (SQLite so sánh phân biệt
+    hoa/thường nên IN(...) không khớp cạnh chữ hoa)."""
+    from app.database import SessionLocal, engine
+    if engine.dialect.name != "mssql":
+        pytest.skip("chỉ tái hiện được trên SQL Server (collation không phân biệt hoa/thường)")
+    from sqlalchemy import update
+    from app.models.materials import GenealogyEdge
+    mat_id = _create_material(client, admin_h, "REUSE-BOUNCE-UC")
+    lot_id = _receive(client, thukho_h, mat_id, "LOT-BOUNCE-UC", 100)
+    child_id = _transfer(client, thukho_h, lot_id, 40, "Kho phân xưởng")["lot_id"]
+    assert _transfer(client, thukho_h, child_id, 40, "Kho công ty")["lot_id"] == lot_id
+    db = SessionLocal()
+    try:
+        for a, b in ((lot_id, child_id), (child_id, lot_id)):
+            db.execute(update(GenealogyEdge).where(GenealogyEdge.from_id == a, GenealogyEdge.to_id == b)
+                       .values(from_id=a.upper(), to_id=b.upper()))
+        db.commit()
+    finally:
+        db.close()
+    fwd = client.get("/api/trace/forward", headers=admin_h, params={"code": "LOT-BOUNCE-UC"})
+    assert fwd.status_code == 200, fwd.text
+    assert fwd.json()["id"].lower() == lot_id.lower()

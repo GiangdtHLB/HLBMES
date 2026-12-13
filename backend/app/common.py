@@ -76,7 +76,16 @@ def lock_for_update(stmt, model):
     không). Phải tự thêm table hint `WITH (UPDLOCK, ROWLOCK)` qua with_hint(..., dialect_name=
     "mssql") — SQLAlchemy chỉ áp dụng hint này khi compile cho đúng dialect "mssql", hoàn toàn
     không ảnh hưởng sqlite/postgresql."""
-    return stmt.with_for_update().with_hint(model, "WITH (UPDLOCK, ROWLOCK)", "mssql")
+    # populate_existing=True: BẮT BUỘC. Hầu hết chỗ gọi đã nạp đối tượng này vào session TRƯỚC
+    # khi khoá (db.get/get_pack_lot... để check sớm). Không có cờ này, SQLAlchemy trả lại ĐÚNG
+    # đối tượng cũ trong identity map mà KHÔNG ghi đè thuộc tính bằng dữ liệu vừa đọc dưới khoá
+    # -> request thứ 2 chờ khoá xong vẫn thấy giá trị CŨ (vd released=False) và làm lại lần nữa.
+    # Gate MSSQL 2026-12-13: test_release_row_concurrent_double_submit_creates_pallets_only_once
+    # FAIL [200, 200] khi thiếu cờ này, PASS khi có. (SessionLocal autoflush=False: đừng sửa
+    # đối tượng rồi mới khoá — thay đổi chưa flush sẽ bị ghi đè bởi dữ liệu đọc lại.)
+    return (stmt.with_for_update()
+            .with_hint(model, "WITH (UPDLOCK, ROWLOCK)", "mssql")
+            .execution_options(populate_existing=True))
 
 
 def resolve_years(years):

@@ -345,12 +345,18 @@ def find_node(db: Session, code: str) -> Optional[tuple]:
         matches = db.execute(select(model).where(getattr(model, code_attr) == code)).scalars().all()
         if len(matches) > 1 and node_type == "lot":
             ids = [getattr(m, pk_attr) for m in matches]
-            edges = db.execute(select(GenealogyEdge.from_id, GenealogyEdge.to_id).where(
+            edges = db.execute(select(GenealogyEdge.from_id, GenealogyEdge.to_id, GenealogyEdge.event_time,
+                                      GenealogyEdge.edge_id).where(
                 GenealogyEdge.from_type == "lot", GenealogyEdge.to_type == "lot",
                 GenealogyEdge.relation == GenealogyRelation.SPLIT.value,
                 GenealogyEdge.source_event == "transfer",
                 GenealogyEdge.from_id.in_(ids), GenealogyEdge.to_id.in_(ids))).all()
-            parent = {i: i for i in ids}
+            # Khoá so sánh = id CHỮ THƯỜNG: trên prod genealogy_edge.from_id/to_id có dòng lưu
+            # CHỮ HOA trong khi material_lot.lot_id chữ thường — SQL Server so sánh không phân
+            # biệt hoa/thường nên IN(...) vẫn khớp, nhưng dict Python thì có -> KeyError -> 500
+            # (gate MSSQL trên dữ liệu prod 2026-12-13).
+            _k = lambda x: str(x).lower()
+            parent = {_k(i): _k(i) for i in ids}
 
             def _find(x):
                 while parent[x] != x:
@@ -358,15 +364,25 @@ def find_node(db: Session, code: str) -> Optional[tuple]:
                     x = parent[x]
                 return x
 
-            for a, b in edges:
-                ra, rb = _find(a), _find(b)
+            for a, b, _t, _e in edges:
+                ra, rb = _find(_k(a)), _find(_k(b))
                 if ra != rb:
                     parent[ra] = rb
             groups = {}
             for i in ids:
-                groups.setdefault(_find(i), []).append(i)
+                groups.setdefault(_find(_k(i)), []).append(i)
             if len(groups) == 1:
-                matches = [min(matches, key=lambda m: getattr(m, "created_at"))]
+                # Dòng GỐC = điểm xuất phát của cạnh điều chuyển SỚM NHẤT trong nhóm. KHÔNG dùng
+                # min(created_at) một mình: dòng con do _transfer_lot tạo ra CHÉP NGUYÊN created_at
+                # của dòng gốc (warehouse.py::_transfer_lot) -> hoà, và min() khi đó phụ thuộc thứ
+                # tự trả về của SELECT không ORDER BY — trên SQL Server KHÔNG xác định (gate MSSQL
+                # 2026-12-13: test_trace_by_lot_code_bounced_between_warehouses_not_ambiguous chọn
+                # nhầm dòng con). Dự phòng (không có cạnh nào có event_time): created_at rồi lot_id.
+                timed = [e for e in edges if e[2] is not None]
+                origin_id = min(timed, key=lambda e: (e[2], e[3]))[0] if timed else None
+                by_id = {_k(getattr(m, pk_attr)): m for m in matches}
+                matches = [by_id[_k(origin_id)] if origin_id is not None and _k(origin_id) in by_id else
+                           min(matches, key=lambda m: (getattr(m, "created_at"), getattr(m, pk_attr)))]
         if len(matches) > 1:
             raise AmbiguousNodeError(
                 f"Mã '{code}' khớp {len(matches)} lô khác nhau (không cùng 1 lần tách kho, thường "
