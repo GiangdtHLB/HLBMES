@@ -1006,3 +1006,146 @@ def bottled_not_approved_report(db: Session) -> dict:
             "qty": p.qty, "ca1_qty": p.ca1_qty, "ca2_qty": p.ca2_qty, "ca3_qty": p.ca3_qty,
         })
     return {"items": items, "total": len(items)}
+
+
+_COMPANY_OVERVIEW_NUMERIC_FIELDS = (
+    "me_nau_thang_nay", "tank_dang_dung", "tank_tong", "qc_fail_count", "hold_count",
+    "deviation_count", "chua_duyet_count", "wort_l_thang_nay", "ferment_du_ngay_hl",
+    "ferment_chua_du_hl", "me_nau_luy_ke_nam", "wort_l_luy_ke_nam",
+)
+
+# Số chỉ tiêu QC FAIL theo CÔNG ĐOẠN sản xuất (yêu cầu người dùng 2026-12-12) — map
+# QualityResult.scope_type sang đúng 4 công đoạn người dùng nêu (Nấu/Lên men/Lọc/Chiết). Bỏ qua
+# scope_type "lot" (QC nguyên vật liệu, không phải công đoạn sản xuất) và "work_order" (không
+# thuộc 4 công đoạn được hỏi) — mirror _SCOPE_MODELS ở trên nhưng CHỈ lấy 4 khoá liên quan.
+QC_FAIL_STAGE_LABELS = {"nau": "Nấu", "len_men": "Lên men", "loc": "Lọc", "chiet": "Chiết"}
+_QC_FAIL_SCOPE_TO_STAGE = {
+    "batch": "nau", "batch_tank": "len_men", "batch_filter_lot": "loc", "batch_pack_lot": "chiet",
+}
+
+
+def _qc_fail_by_stage(db: Session, now_local) -> dict:
+    """Đếm số BẢN GHI QualityResult.status=FAIL theo từng công đoạn, theo TỪNG THÁNG 1→12 của
+    năm hiện tại + tổng lũy kế năm (yêu cầu người dùng 2026-12-12: "biểu đồ từ tháng 1 đến tháng
+    12... cột cuối cùng là lũy kế") — đây là ĐẾM SỰ KIỆN (mỗi lần 1 chỉ tiêu được chấm FAIL tính
+    1, kể cả cùng 1 lô/chỉ tiêu bị FAIL nhiều lần qua các lần đo khác nhau), KHÁC với
+    qc_attention_alerts()'s fail_param_count (đếm theo chỉ tiêu ĐANG fail ở GIÁ TRỊ MỚI NHẤT,
+    không theo thời gian) — 2 khái niệm phục vụ 2 mục đích khác nhau (cảnh báo đang mở vs xu
+    hướng chất lượng theo thời gian), không thay thế cho nhau."""
+    rows = db.execute(select(QualityResult.scope_type, QualityResult.recorded_at).where(
+        QualityResult.status == ResultStatus.FAIL.value,
+        QualityResult.scope_type.in_(_QC_FAIL_SCOPE_TO_STAGE.keys()),
+    )).all()
+    by_month = [{k: 0 for k in QC_FAIL_STAGE_LABELS} for _ in range(12)]
+    nam = {k: 0 for k in QC_FAIL_STAGE_LABELS}
+    for scope_type, recorded_at in rows:
+        ld = _local_date(recorded_at)
+        if not ld or ld.year != now_local.year:
+            continue
+        stage = _QC_FAIL_SCOPE_TO_STAGE[scope_type]
+        nam[stage] += 1
+        by_month[ld.month - 1][stage] += 1
+    return {"by_month": by_month, "nam": nam}
+
+
+def company_overview() -> dict:
+    """Tổng hợp số liệu CẢ NHIỀU NHÀ MÁY trong 1 lần gọi — màn hình DUY NHẤT trong toàn hệ
+    thống đọc nhiều hơn 1 database cùng lúc (mọi màn hình khác chỉ đọc đúng 1 DB theo nhà máy
+    đang chọn của phiên làm việc, xem security.py/database.py::sessionmaker_for_site). Dùng
+    thẳng sessionmaker của TỪNG nhà máy trong site_registry — không phụ thuộc nhà máy đang
+    chọn của người gọi (đây là lý do hàm này KHÔNG nhận tham số `db` như các hàm khác trong
+    module). Yêu cầu người dùng 2026-12-12: "làm 1 dashboard tổng hợp cả 2 nhà máy".
+
+    Mỗi chỉ tiêu TÁI DÙNG đúng hàm/field đã có, không viết logic nghiệp vụ mới (tránh tính ra
+    số khác với số đang hiện ở Tổng quan từng nhà máy):
+    - Mẻ nấu (tháng này) + Tank đang dùng/Tổng: production_summary() (me_nau.trong_thang,
+      tank_len_men.dang_su_dung/.total).
+    - Cảnh báo QC / Hold / Deviation: qc_attention_alerts() — lọc Y HỆT VIEWS.dashboard phía
+      frontend (fail_param_count>0 / "on_hold" kèm fail>0 / "deviation" trong reasons).
+    - Đã chiết chưa duyệt: bottled_not_approved_report().total.
+    - Tổng dịch nấu (tháng này): BatchExecution.actual_qty, mốc start_at — mirror
+      production_reports.py::monthly_production_overview (cùng field, cùng ý nghĩa "dịch nấu").
+    - Lên men đủ ngày/chưa đủ ngày (hl): list_tanks_out() — CHỈ tank đang đúng nghĩa lên men
+      (status len_men/cho_loc, mirror _batch_tank_len_men_counts), so days_elapsed với
+      ferment_days_std đã tính sẵn ở _tank_out(), cộng on_hand (đã là hl, không tự quy đổi).
+
+    1 nhà máy lỗi (mất kết nối/CSDL) KHÔNG làm hỏng cả trang — item của nhà máy đó trả
+    `ok: False` kèm lý do, các nhà máy còn lại vẫn tính bình thường, cộng vào tổng."""
+    from .. import site_registry
+    from .batch_pipeline import list_tanks_out
+    from .production_reports import monthly_production_overview
+
+    sites_out = []
+    for entry in site_registry.registry().values():
+        db = entry.sessionmaker()
+        try:
+            summary = production_summary(db)
+            alerts = qc_attention_alerts(db)
+            items = alerts["items"]
+            qc_fail = sum(1 for it in items if it["fail_param_count"] > 0)
+            hold = sum(1 for it in items if "on_hold" in it["reasons"] and it["fail_param_count"] > 0)
+            deviation = sum(1 for it in items if "deviation" in it["reasons"])
+            bna_total = bottled_not_approved_report(db)["total"]
+
+            # Mẻ nấu/dịch nấu theo THÁNG 1→12 + lũy kế năm (yêu cầu người dùng 2026-12-12: "biểu
+            # đồ từ tháng 1 đến tháng 12... cột cuối cùng là lũy kế") — TÁI DÙNG NGUYÊN
+            # monthly_production_overview() (đúng report "BC tổng quan theo tháng" đã có từ
+            # 2026-12-10), không tự tính lại bằng vòng lặp riêng — tránh ra 2 số liệu "mẻ nấu"/
+            # "dịch nấu" khác nhau giữa 2 màn hình.
+            now_local = _local_date(utcnow())
+            monthly = monthly_production_overview(db, now_local.year)
+            me_nau_by_month = [it["batch_count"] for it in monthly["items"]]
+            wort_l_by_month = [it["wort_l"] for it in monthly["items"]]
+            wort_l = monthly["items"][now_local.month - 1]["wort_l"]
+            me_nau_nam = monthly["total"]["batch_count"]
+            wort_l_nam = monthly["total"]["wort_l"]
+
+            # list_tanks_out trả TOÀN BỘ dòng BatchTank lịch sử (nhiều dòng/1 tank vật lý qua
+            # nhiều đợt lên men) — PHẢI khử trùng lặp về đúng dòng MỚI NHẤT/mã tank trước khi
+            # cộng lít, mirror ĐÚNG _batch_tank_len_men_counts (sort theo created_at GIẢM DẦN,
+            # setdefault giữ dòng gặp ĐẦU TIÊN = mới nhất) — thiếu bước này sẽ cộng trùng lít
+            # của tank đã qua nhiều đợt, ra số lớn hơn thật (bug phát hiện lúc kiểm thử sống
+            # 2026-12-12: 1 tank "đang dùng" nhưng tổng lít đủ+chưa đủ ngày > thể tích 1 tank).
+            tanks = list_tanks_out(db)
+            latest_by_tank_lm: dict[str, dict] = {}
+            for t in tanks:
+                if t["tank_lm"]:
+                    latest_by_tank_lm.setdefault(t["tank_lm"], t)
+            ferment_tanks = [t for t in latest_by_tank_lm.values() if t["status"] in ("len_men", "cho_loc")]
+            du_ngay_hl = sum(
+                t["on_hand"] or 0.0 for t in ferment_tanks
+                if t["days_elapsed"] is not None and t["ferment_days_std"] is not None
+                and t["days_elapsed"] >= t["ferment_days_std"]
+            )
+            tong_ferment_hl = sum(t["on_hand"] or 0.0 for t in ferment_tanks)
+            qc_fail_stage = _qc_fail_by_stage(db, now_local)
+
+            sites_out.append({
+                "code": entry.code, "label": entry.label, "ok": True,
+                "me_nau_thang_nay": summary["me_nau"]["trong_thang"],
+                "tank_dang_dung": summary["tank_len_men"]["dang_su_dung"],
+                "tank_tong": summary["tank_len_men"]["total"],
+                "qc_fail_count": qc_fail, "hold_count": hold, "deviation_count": deviation,
+                "chua_duyet_count": bna_total,
+                "wort_l_thang_nay": round(wort_l, 1),
+                "ferment_du_ngay_hl": round(du_ngay_hl, 1),
+                "ferment_chua_du_hl": round(tong_ferment_hl - du_ngay_hl, 1),
+                "me_nau_luy_ke_nam": me_nau_nam,
+                "wort_l_luy_ke_nam": round(wort_l_nam, 1),
+                "me_nau_by_month": me_nau_by_month,
+                "wort_l_by_month": wort_l_by_month,
+                "qc_fail_by_stage_nam": qc_fail_stage["nam"],
+                "qc_fail_by_stage_by_month": qc_fail_stage["by_month"],
+            })
+        except Exception as exc:
+            sites_out.append({"code": entry.code, "label": entry.label, "ok": False, "error": str(exc)})
+        finally:
+            db.close()
+
+    totals = {f: 0 for f in _COMPANY_OVERVIEW_NUMERIC_FIELDS}
+    for s in sites_out:
+        if not s["ok"]:
+            continue
+        for f in _COMPANY_OVERVIEW_NUMERIC_FIELDS:
+            totals[f] += s[f]
+    return {"sites": sites_out, "totals": totals}

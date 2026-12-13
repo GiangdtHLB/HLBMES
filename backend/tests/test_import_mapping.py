@@ -7,7 +7,7 @@ import os
 import tempfile
 
 _TMP = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-os.environ.setdefault("MES_DATABASE_URL", f"sqlite:///{_TMP.name}")
+os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{_TMP.name}"
 os.environ.setdefault("MES_RL_ENABLED", "0")
 os.environ.setdefault("MES_ADMIN_PASSWORD", "AdminTest123")
 os.environ["MES_IMPORT_DIR"] = tempfile.mkdtemp(prefix="mesimp_")

@@ -21,7 +21,7 @@ import os
 import tempfile
 
 _TMP = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-os.environ["MES_DATABASE_URL"] = f"sqlite:///{_TMP.name}"
+os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{_TMP.name}"
 os.environ["MES_DEV_HEADER_AUTH"] = "0"
 os.environ["MES_RL_ENABLED"] = "0"
 os.environ["MES_ADMIN_PASSWORD"] = "AdminTest123"
@@ -29,6 +29,7 @@ os.environ["MES_ADMIN_PASSWORD"] = "AdminTest123"
 import pytest
 from fastapi.testclient import TestClient
 
+from app.database import engine
 from app.main import app
 from app import seed as seed_mod
 
@@ -431,6 +432,94 @@ def test_release_row_blocked_when_already_released(client, admin_h):
 
     dup = _release_row(client, admin_h, pack_lot_id, row_id, loc_id)
     assert dup.status_code == 409, dup.text
+
+
+@pytest.mark.skipif(
+    engine.dialect.name == "sqlite",
+    reason=(
+        "SQLite không hỗ trợ khoá hàng thật qua with_for_update()/table hint (chỉ MSSQL/"
+        "Postgres có) nên race KHÔNG BỊ CHẶN ngay cả sau khi sửa (đã xác nhận: test fail cả "
+        "trước lẫn sau khi thêm lock_for_update trên SQLite) — đây CHÍNH LÀ lý do SQLite không "
+        "tái hiện được lỗi gốc đã gây sự cố production. Chạy với "
+        "MES_TEST_DATABASE_URL trỏ SQL Server/Postgres thật để kiểm chứng bản vá này."
+    ),
+)
+def test_release_row_concurrent_double_submit_creates_pallets_only_once(client, admin_h):
+    """Sự cố production 2026-12-12: 2 request release gần như đồng thời cùng 1 dòng (người dùng
+    bấm lại khi request trước đang chậm) cả 2 đều qua được check "released" rồi MỖI request tạo
+    1 bộ pallet riêng — lô có 109 pallet thay vì 55 (PKG-540765, dòng c82754e0, release cách
+    nhau 15 giây, cùng 1 người, cả 2 lần đều trả 200). Nguyên nhân: with_for_update() một mình
+    KHÔNG khoá gì trên SQL Server, xem common.py::lock_for_update. Test gọi THẬT 2 thread riêng
+    (2 session DB riêng, như 2 request thật qua TestClient) cùng release 1 dòng — SQLite không
+    tái hiện y hệt đặc tính khoá MSSQL, nhưng bất biến NGHIỆP VỤ phải đúng trên MỌI dialect:
+    đúng 1 lần thành công, số pallet tạo ra = ceil(qty/units_per_pallet), KHÔNG được gấp đôi."""
+    import math
+    import threading
+
+    fp_id = _make_sku(client, admin_h, "RACE01")
+    spec_id = _make_spec(client, admin_h, fp_id, "QCRACE", 100)
+    pack_lot_id = _build_pack_lot(client, admin_h, "RACE01", fp_id, ca1=540)
+    loc_id = _make_location(client, admin_h, "RACE01", capacity=50)
+    saved = _save_allocations(client, admin_h, pack_lot_id, [{"spec_id": spec_id, "quantity": 540}])
+    assert saved.status_code == 200, saved.text
+    row_id = saved.json()["pack_allocations"][0]["row_id"]
+
+    results = []
+    barrier = threading.Barrier(2)
+
+    def fire():
+        barrier.wait()   # 2 thread cùng xuất phát gần như đồng thời, mô phỏng đúng kịch bản
+                          # "bấm lại khi request trước đang chậm" đã gây sự cố
+        r = _release_row(client, admin_h, pack_lot_id, row_id, loc_id)
+        results.append(r)
+
+    threads = [threading.Thread(target=fire) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+        assert not t.is_alive(), "1 trong 2 request release bị treo quá 15s"
+
+    assert len(results) == 2
+    oks = [r for r in results if r.status_code == 200]
+    rejected = [r for r in results if r.status_code != 200]
+    assert len(oks) == 1, (
+        f"Phải đúng 1 trong 2 request release đồng thời thành công, thực tế mã trả về: "
+        f"{[r.status_code for r in results]}")
+    assert rejected[0].status_code == 409, rejected[0].text
+    assert "đã được Duyệt nhập kho" in rejected[0].json()["detail"]
+
+    p = client.get(f"/api/batch-pack-lots/{pack_lot_id}", headers=admin_h).json()
+    lot_code = p["lot_no"] or p["pack_lot_code"]
+    pallets = client.get("/api/wms/pallets", headers=admin_h, params={"lot_code": lot_code}).json()
+    expected_pallets = math.ceil(540 / 100)
+    assert len(pallets) == expected_pallets, (
+        f"Kỳ vọng đúng {expected_pallets} pallet (ceil(540/100)), thực tế {len(pallets)} — nhiều "
+        "hơn tức đã tạo pallet trùng do thiếu khoá hàng thật (đúng lỗi gây sự cố 2026-12-12)")
+
+
+def test_release_row_large_batch_5400_units_54_pallets_succeeds(client, admin_h):
+    """Release 1 dòng lớn (5.400 đơn vị, upc=100 -> 54 pallet full, giống quy mô gây sự cố
+    production 2026-12-12) vẫn phải thành công trọn vẹn, đúng số pallet, sau khi đổi sang bulk
+    insert wms_case + gộp audit 1 dòng/lần release (xem wms.py::_build_pallet,
+    batch_pipeline.py::release_pack_lot_allocation). Đo trên SQLite local (không có độ trễ
+    mạng/khoá CSDL như MSSQL thật): 0.51s (code cũ, 1 INSERT/thùng + 1 audit/pallet) -> 0.23s
+    (đã sửa) cho cùng 1 lần release — xem commit message Việc 3 để biết số đo đầy đủ."""
+    fp_id = _make_sku(client, admin_h, "BIGREL540")
+    spec_id = _make_spec(client, admin_h, fp_id, "QCBIGREL", 100)
+    pack_lot_id = _build_pack_lot(client, admin_h, "BIGREL540", fp_id, ca1=5400)
+    loc_id = _make_location(client, admin_h, "BIGREL540", capacity=60)
+    saved = _save_allocations(client, admin_h, pack_lot_id, [{"spec_id": spec_id, "quantity": 5400}])
+    assert saved.status_code == 200, saved.text
+    row_id = saved.json()["pack_allocations"][0]["row_id"]
+
+    r = _release_row(client, admin_h, pack_lot_id, row_id, loc_id)
+    assert r.status_code == 200, r.text
+    assert len(r.json()["pallet_codes"]) == 54
+
+    p = client.get(f"/api/batch-pack-lots/{pack_lot_id}", headers=admin_h).json()
+    assert p["pack_allocations"][0]["released"] is True
+    assert p["stocked"] is True
 
 
 def test_release_row_not_found(client, admin_h):

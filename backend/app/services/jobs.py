@@ -1,8 +1,11 @@
 """Worker tác vụ nền in-process (ThreadPoolExecutor) + registry handler.
 
-submit() tạo Job(queued) rồi đẩy vào executor; worker mở SessionLocal riêng, chạy
-handler theo `kind`, cập nhật trạng thái/kết quả. Quy mô lớn: thay executor bằng
-Celery/RQ + Redis — interface submit()/get() giữ nguyên.
+submit() tạo Job(queued) rồi đẩy vào executor; worker mở session riêng theo ĐÚNG nhà máy
+user đang chọn lúc submit (xem database.py::sessionmaker_for_site — KHÔNG mở SessionLocal()
+mặc định thẳng, kẻo tác vụ luôn chạy nhầm vào dữ liệu nhà máy mặc định khi user đang ở nhà máy
+khác, thậm chí tìm không thấy Job vừa tạo vì nó nằm ở database khác — lỗi thật đã xác nhận
+2026-12-12), chạy handler theo `kind`, cập nhật trạng thái/kết quả. Quy mô lớn: thay executor
+bằng Celery/RQ + Redis — interface submit()/get() giữ nguyên.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..common import new_id, utcnow
-from ..database import SessionLocal
+from ..database import sessionmaker_for_site
 from ..errors import DomainError, NotFoundError, PermissionError_
 from ..logging_config import get_logger
 from ..models.jobs import Job
@@ -37,13 +40,13 @@ def submit(db: Session, kind: str, params: dict, user: User) -> Job:
     db.add(job)
     db.commit()
     db.refresh(job)
-    _executor.submit(_run, job.job_id)
+    _executor.submit(_run, job.job_id, user.site_id)
     log.info("job submitted id=%s kind=%s by=%s", job.job_id, kind, user.username)
     return job
 
 
-def _run(job_id: str) -> None:
-    db = SessionLocal()
+def _run(job_id: str, site_id: str | None = None) -> None:
+    db = sessionmaker_for_site(site_id)()
     try:
         job = db.get(Job, job_id)
         if not job:

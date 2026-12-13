@@ -1,11 +1,12 @@
-"""Test báo cáo điện SCADA ngoài theo site — deployment này chỉ phục vụ nhà máy Đông Mai
-(site "hl"/Hạ Long đã bị gỡ 2026-09-11, xem services/energy_external.py::SITE_PURPOSE)."""
+"""Test báo cáo điện SCADA ngoài theo site — xem services/energy_external.py::SITE_PURPOSE.
+Site "hl"/Hạ Long đã bị gỡ 2026-09-11, bật lại 2026-12-12 theo yêu cầu người dùng (kiến trúc đa
+nhà máy mới, CSDL_NL_HL cùng schema Energy/NameSys với Đông Mai)."""
 
 import os
 import tempfile
 
 _TMP = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-os.environ["MES_DATABASE_URL"] = f"sqlite:///{_TMP.name}"
+os.environ["MES_DATABASE_URL"] = os.environ.get("MES_TEST_DATABASE_URL") or f"sqlite:///{_TMP.name}"
 os.environ["MES_DEV_HEADER_AUTH"] = "0"
 os.environ["MES_RL_ENABLED"] = "0"
 os.environ["MES_ADMIN_PASSWORD"] = "AdminTest123"
@@ -39,11 +40,13 @@ def admin_h(client):
     return _login(client, "admin", "AdminTest123")
 
 
-def test_external_sites_lists_dm_only(client, admin_h):
+def test_external_sites_lists_dm_and_hl(client, admin_h):
+    """Bật lại site 'hl' (Hạ Long) 2026-12-12 — theo yêu cầu người dùng, CSDL_NL_HL cùng schema
+    Energy/NameSys với Đông Mai nên dùng chung code, chỉ khác SqlConnection."""
     r = client.get("/api/energy/external-sites", headers=admin_h)
     assert r.status_code == 200, r.text
     sites = {row["site"]: row["label"] for row in r.json()}
-    assert sites == {"dm": "Đông Mai"}
+    assert sites == {"dm": "Đông Mai", "hl": "Nhà Máy Hạ Long"}
 
 
 def test_invalid_site_returns_domain_error(client, admin_h):

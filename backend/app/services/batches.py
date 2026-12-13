@@ -18,6 +18,7 @@ from ..common import (
     QualityStatus,
     Role,
     WorkOrderState,
+    lock_for_update,
     new_id,
     utcnow,
 )
@@ -249,12 +250,14 @@ def set_actual_qty(db: Session, batch_id: str, actual_qty: float, user: User) ->
     khi actual_qty được ghi/sửa, cộng thêm đúng phần CHÊNH LỆCH (mirror on_hand giảm theo DELTA ở
     finish_filter_tank/finish_bottle) vào on_hand/volume_hl của tank đang gộp (nếu có)."""
     require_role(user, Role.OPERATOR, Role.SUPERVISOR, Role.ENGINEER)
-    # with_for_update(): khóa dòng MẺ TRƯỚC khi đọc actual_qty cũ để tính delta — 2 request sửa
-    # actual_qty gần như đồng thời trên CÙNG mẻ có thể cùng đọc actual_qty cũ, ghi đè mất lần ghi
-    # trước (lost update, audit rủi ro 2026-10-04). Khóa MẺ trước rồi mới khóa TANK bên dưới (giữ
-    # đúng thứ tự mẻ-trước-lô/tank đã dùng ở consume_lot/transition, tránh deadlock ngược chiều).
-    batch = db.execute(select(BatchExecution).where(
-        BatchExecution.batch_id == batch_id).with_for_update()).scalar_one_or_none()
+    # lock_for_update(): khóa THẬT dòng MẺ TRƯỚC khi đọc actual_qty cũ để tính delta — 2 request
+    # sửa actual_qty gần như đồng thời trên CÙNG mẻ có thể cùng đọc actual_qty cũ, ghi đè mất lần
+    # ghi trước (lost update, audit rủi ro 2026-10-04). Khóa MẺ trước rồi mới khóa TANK bên dưới
+    # (giữ đúng thứ tự mẻ-trước-lô/tank đã dùng ở consume_lot/transition, tránh deadlock ngược
+    # chiều). with_for_update() một mình không khoá gì trên SQL Server, xem
+    # common.py::lock_for_update.
+    batch = db.execute(lock_for_update(select(BatchExecution).where(
+        BatchExecution.batch_id == batch_id), BatchExecution)).scalar_one_or_none()
     if not batch:
         raise NotFoundError("Batch không tồn tại.")
     _assert_not_locked(batch)
@@ -266,12 +269,12 @@ def set_actual_qty(db: Session, batch_id: str, actual_qty: float, user: User) ->
     if delta:
         link = db.execute(select(BatchTankLink).where(BatchTankLink.batch_id == batch_id)).scalar_one_or_none()
         if link:
-            # with_for_update(): khóa dòng tank TRƯỚC khi đọc-rồi-ghi on_hand — nhiều mẻ có thể
-            # cùng gộp vào 1 tank (merge_batches_into_tank), nên 2 mẻ ghi actual_qty gần như
+            # lock_for_update(): khóa THẬT dòng tank TRƯỚC khi đọc-rồi-ghi on_hand — nhiều mẻ có
+            # thể cùng gộp vào 1 tank (merge_batches_into_tank), nên 2 mẻ ghi actual_qty gần như
             # đồng thời có thể cùng đọc on_hand cũ, mất 1 lần cộng (audit rủi ro 2026-09-15,
             # cùng lớp race đã sửa cho lot.quantity ở warehouse.py 2026-09-03).
-            tank = db.execute(select(BatchTank).where(
-                BatchTank.tank_id == link.tank_id).with_for_update()).scalar_one_or_none()
+            tank = db.execute(lock_for_update(select(BatchTank).where(
+                BatchTank.tank_id == link.tank_id), BatchTank)).scalar_one_or_none()
             if tank:
                 from . import batch_pipeline as batch_pipeline_svc
                 # Tank có thể đã bị khóa qua services/ebr.py::lock_pack_lot (cascade xuống cả
@@ -294,15 +297,15 @@ def set_actual_qty(db: Session, batch_id: str, actual_qty: float, user: User) ->
 
 
 def transition(db: Session, batch_id: str, target: str, user: User, reason: str = None) -> BatchExecution:
-    # with_for_update(): khóa dòng MẺ TRƯỚC khi đọc/kiểm tra trạng thái — 2 lời gọi hủy mẻ gần
-    # như đồng thời (hoặc hủy 1 mẻ qua đây đồng thời với hủy cascade từ Lệnh SX cha, xem
+    # lock_for_update(): khóa THẬT dòng MẺ TRƯỚC khi đọc/kiểm tra trạng thái — 2 lời gọi hủy mẻ
+    # gần như đồng thời (hoặc hủy 1 mẻ qua đây đồng thời với hủy cascade từ Lệnh SX cha, xem
     # workorders.py::_cancel_active_batches) trên CÙNG mẻ trước đây đều đọc được state CHƯA khóa
     # và CÙNG tập GenealogyEdge consume CHƯA bị xóa (bên kia chưa commit) — cả 2 cùng tính
     # "take = edge.quantity" rồi cùng hoàn vào lô NVL, hoàn NVL 2 LẦN cho cùng 1 lượt hủy (audit
     # rủi ro 2026-10-04). Khóa mẻ TRƯỚC lô NVL (_refund_consumed_materials khóa lô sau, giữ đúng
     # thứ tự mẻ-trước-lô mà consume_lot đã dùng, tránh deadlock ngược chiều).
-    batch = db.execute(select(BatchExecution).where(
-        BatchExecution.batch_id == batch_id).with_for_update()).scalar_one_or_none()
+    batch = db.execute(lock_for_update(select(BatchExecution).where(
+        BatchExecution.batch_id == batch_id), BatchExecution)).scalar_one_or_none()
     if not batch:
         raise NotFoundError("Batch không tồn tại.")
     _assert_not_locked(batch)
@@ -400,12 +403,12 @@ def record_actual(db: Session, batch_id: str, actual: dict, user: User) -> Batch
     services/recipes.py::_resolve_param_items), mirror cách record_result (quality.py) nhận
     lower_limit/upper_limit do client gửi kèm (đã lấy từ server trước đó) để tính pass/fail,
     không tự tra lại danh mục ở đây."""
-    # with_for_update(): khóa dòng MẺ TRƯỚC khi đọc batch.actuals để nối thêm entry — ghi đè CẢ
-    # CỘT JSON (list) chứ không update từng dòng, nên 2 request ghi actual gần như đồng thời
-    # (2 vận hành viên nhập quan trắc khác nhau) có thể cùng đọc actuals cũ, ai ghi sau sẽ ghi đè
-    # mất kết quả người ghi trước (lost update, audit rủi ro 2026-10-04).
-    batch = db.execute(select(BatchExecution).where(
-        BatchExecution.batch_id == batch_id).with_for_update()).scalar_one_or_none()
+    # lock_for_update(): khóa THẬT dòng MẺ TRƯỚC khi đọc batch.actuals để nối thêm entry — ghi
+    # đè CẢ CỘT JSON (list) chứ không update từng dòng, nên 2 request ghi actual gần như đồng
+    # thời (2 vận hành viên nhập quan trắc khác nhau) có thể cùng đọc actuals cũ, ai ghi sau sẽ
+    # ghi đè mất kết quả người ghi trước (lost update, audit rủi ro 2026-10-04).
+    batch = db.execute(lock_for_update(select(BatchExecution).where(
+        BatchExecution.batch_id == batch_id), BatchExecution)).scalar_one_or_none()
     if not batch:
         raise NotFoundError("Batch không tồn tại.")
     _assert_not_locked(batch)
@@ -455,15 +458,15 @@ def consume_lot(db: Session, batch_id: str, lot_id: str, quantity: float, user: 
     "Tiêu thụ lô" đơn lẻ (routers/batches.py) gọi trực tiếp, không qua dispense() nên vẫn dùng
     mặc định commit=True để hành vi không đổi."""
     require_role(user, Role.OPERATOR, Role.SUPERVISOR, Role.ENGINEER)
-    # with_for_update(): khóa dòng MẺ TRƯỚC khi đọc "đã dùng" cho kiểm tra trần định mức BOM bên
-    # dưới — 2 lời gọi consume_lot gần như đồng thời trên CÙNG mẻ (khác lô/vật tư nhưng CÙNG 1
-    # Nhóm vật tư thay thế dùng chung 1 trần, xem bom.py::ceiling_for_material) có thể cùng đọc
-    # "đã dùng" trước khi cái nào commit, cùng qua được kiểm tra rồi cùng ghi — tổng vượt trần dù
-    # allow_over=False (audit rủi ro 2026-09-15). Khóa mẻ TRƯỚC lô (không phải ngược lại) vì
-    # không có chỗ nào khác trong module này khóa lô rồi mới khóa mẻ — giữ đúng thứ tự này ở mọi
-    # nơi khác để tránh deadlock.
-    batch = db.execute(select(BatchExecution).where(
-        BatchExecution.batch_id == batch_id).with_for_update()).scalar_one_or_none()
+    # lock_for_update(): khóa THẬT dòng MẺ TRƯỚC khi đọc "đã dùng" cho kiểm tra trần định mức
+    # BOM bên dưới — 2 lời gọi consume_lot gần như đồng thời trên CÙNG mẻ (khác lô/vật tư nhưng
+    # CÙNG 1 Nhóm vật tư thay thế dùng chung 1 trần, xem bom.py::ceiling_for_material) có thể
+    # cùng đọc "đã dùng" trước khi cái nào commit, cùng qua được kiểm tra rồi cùng ghi — tổng
+    # vượt trần dù allow_over=False (audit rủi ro 2026-09-15). Khóa mẻ TRƯỚC lô (không phải
+    # ngược lại) vì không có chỗ nào khác trong module này khóa lô rồi mới khóa mẻ — giữ đúng
+    # thứ tự này ở mọi nơi khác để tránh deadlock.
+    batch = db.execute(lock_for_update(select(BatchExecution).where(
+        BatchExecution.batch_id == batch_id), BatchExecution)).scalar_one_or_none()
     if not batch:
         raise NotFoundError("Batch không tồn tại.")
     # Chỉ chặn theo ebr_locked (_assert_not_locked) — mirror MỌI hàm sửa mẻ khác (adjust_actual,
@@ -471,11 +474,11 @@ def consume_lot(db: Session, batch_id: str, lot_id: str, quantity: float, user: 
     # "closed" (xong quy trình) nhưng hồ sơ EBR CHƯA khóa chính thức (ebr_locked=False) — vẫn cần
     # cấp liệu bổ sung/sửa được cho tới khi EBR thật sự khóa (yêu cầu người dùng 2026-09-15).
     _assert_not_locked(batch)
-    # with_for_update(): khóa hàng lô NVL TRƯỚC khi đọc-rồi-ghi quantity — 2 request cấp liệu
-    # gần như đồng thời trên CÙNG lô (VD cấp liệu cho 2 mẻ khác nhau cùng lúc) có thể cùng đọc
-    # quantity cũ, mất 1 lần trừ trên DB có row-lock thật (SQL Server/Postgres — SQLite bỏ qua;
-    # 2026-09-03, audit Kho công ty/phân xưởng).
-    lot = db.execute(select(MaterialLot).where(MaterialLot.lot_id == lot_id).with_for_update()).scalar_one_or_none()
+    # lock_for_update(): khóa THẬT hàng lô NVL TRƯỚC khi đọc-rồi-ghi quantity — 2 request cấp
+    # liệu gần như đồng thời trên CÙNG lô (VD cấp liệu cho 2 mẻ khác nhau cùng lúc) có thể cùng
+    # đọc quantity cũ, mất 1 lần trừ (2026-09-03, audit Kho công ty/phân xưởng).
+    lot = db.execute(lock_for_update(select(MaterialLot).where(
+        MaterialLot.lot_id == lot_id), MaterialLot)).scalar_one_or_none()
     if not lot:
         raise NotFoundError("Lô vật tư không tồn tại.")
     # Chỉ chặn lô NVL THẬT (material_id khác None, nhập từ kho) — lô do 1 mẻ khác SẢN XUẤT ra

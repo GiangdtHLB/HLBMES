@@ -5,6 +5,13 @@ class DomainError(Exception):
     """Lỗi quy tắc nghiệp vụ (HTTP 409/400)."""
 
 
+class ServiceBusyError(Exception):
+    """Hệ thống đang bận do khoá tạm thời ở tầng CSDL (vd sp_getapplock hết thời gian chờ) —
+    KHÔNG phải lỗi dữ liệu/nghiệp vụ, client nên thử lại sau vài giây (HTTP 503). Xem
+    audit.py::_acquire_db_lock — sự cố treo app 2026-12-06/12 do code cũ không kiểm tra giá
+    trị trả về của sp_getapplock khi hết thời gian chờ (trả -1, không raise exception)."""
+
+
 class NotFoundError(Exception):
     """Không tìm thấy entity (HTTP 404)."""
 

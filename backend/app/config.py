@@ -21,6 +21,13 @@ class Settings(BaseSettings):
 
     # --- Nhà máy (đa nhà máy: mỗi tiến trình 1 nhà máy, cùng code, khác DATABASE_URL) ---
     site_label: str = "Nhà Máy Đông Mai"   # MES_SITE_LABEL — hiển thị ở tiêu đề/đăng nhập/nav
+    # Mã nhà máy ứng với DATABASE_URL/site_label ở TRÊN (tiến trình này) — dùng làm "site mặc
+    # định" trong site_registry.py khi khai thêm nhà máy khác qua MES_SITES.
+    site_code: str = "default"             # MES_SITE_CODE
+    # Khai các nhà máy KHÁC (ngoài site mặc định ở trên) — JSON list[{code,label,database_url}]
+    # — xem app/site_registry.py. Rỗng (mặc định) = hệ thống chỉ có 1 nhà máy, hành vi y hệt
+    # trước khi có tính năng đa nhà máy (xác nhận người dùng 2026-12-12: "ok làm đi").
+    sites: str = ""                        # MES_SITES
 
     # --- Database ---
     database_url: str = ""        # MES_DATABASE_URL; rỗng → SQLite dev (tính bên dưới)
@@ -70,6 +77,8 @@ settings = Settings()
 
 # ---- Hằng module-level (tương thích ngược) ----
 SITE_LABEL = settings.site_label
+SITE_CODE = settings.site_code
+SITES_JSON = settings.sites
 APP_NAME = f"MES Bia Hạ Long - {SITE_LABEL}"
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
 DATABASE_URL = settings.database_url or f"sqlite:///{BASE_DIR / 'mes.db'}"

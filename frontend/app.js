@@ -131,6 +131,14 @@ const statusBadge = (cls, label) => `<span class="badge ${cls || "pending"}">${e
 const scopeBadge = (raw) => (raw === "*" || raw == null || raw === "")
   ? '<span class="badge available">Toàn nhà máy</span>'
   : String(raw).split(",").map(s => `<span class="badge planned" style="margin:2px">${esc(s.trim())}</span>`).join(" ");
+// Đa nhà máy — allowed_sites (csv mã nhà máy hoặc "*") -> badge hiện TÊN nhà máy (không phải mã
+// thô) bằng cách tra sitesCatalog ({key,label}, từ GET /auth/scope-catalog::sites).
+const siteBadge = (raw, sitesCatalog) => {
+  if (raw === "*" || raw == null || raw === "") return '<span class="badge available">Tất cả nhà máy</span>';
+  const byKey = Object.fromEntries((sitesCatalog || []).map(s => [s.key, s.label]));
+  return String(raw).split(",").map(s => s.trim()).filter(Boolean)
+    .map(code => `<span class="badge planned" style="margin:2px">${esc(byKey[code] || code)}</span>`).join(" ");
+};
 
 // ---------- ô chọn phạm vi dữ liệu (line/khu vực/loại test QC/địa điểm kho) ----------
 // items: mảng string hoặc mảng {key,label}. current: csv hoặc "*"/rỗng = không giới hạn.
@@ -637,7 +645,221 @@ function gotoBatchTank(tankId) {
 }
 
 // ================= DASHBOARD =================
+// "site" = Tổng quan thường (đúng 1 nhà máy đang chọn, như trước giờ — KHÔNG hiện tab gì, mỗi
+// nhà máy chỉ hiện đúng nhà máy đó, yêu cầu người dùng 2026-12-13: "bỏ chỗ này, nhà máy nào
+// hiện nhà máy đó thôi") · "combined" = trang "🌐 Tổng hợp" (đọc CẢ 2 database cùng lúc, xem
+// reports.py::company_overview) — vào bằng nút "🌐 Tổng hợp 2 nhà máy" trong modal "Chọn nhà
+// máy" (xem openSitePicker), KHÔNG qua tab trên Tổng quan nữa.
+let DASHBOARD_TAB = "site";
+
+// null = đang xem Tổng hợp (cộng cả 2 nhà máy) · mã nhà máy = đang "xem nhanh" ĐÚNG nhà máy đó
+// NGAY TRONG trang Tổng hợp — KHÔNG đổi current_site thật của phiên (yêu cầu người dùng
+// 2026-12-13: "chỉ để xem dasdboard của nhà máy đó thôi, không được về hẳn nhà máy đông mai" —
+// tức bấm tab nhà máy ở đây KHÔNG được làm phiên thật sự chuyển sang nhà máy đó, chỉ đổi NỘI
+// DUNG hiện trong đúng trang này). Vì vậy dữ liệu dùng để "xem nhanh" PHẢI lấy từ company-
+// overview/company-filling-report (đã tự mở đúng session riêng từng nhà máy, không phụ thuộc
+// current_site) — không gọi lại các API thường (/batches, /batch-tanks...) vì những API đó
+// luôn đọc theo current_site thật, gọi sẽ ra nhầm dữ liệu của nhà máy đang chọn thật, không
+// phải nhà máy đang "xem nhanh".
+let COMBINED_PREVIEW_SITE = null;
+
+// 3 tab CHỈ hiện khi đang ở trang "🌐 Tổng hợp" (renderCompanyOverviewTab). Tổng quan thường
+// ("site") không gọi hàm này nữa.
+function dashboardTabBarHtml() {
+  const sites = Array.isArray(CURRENT_USER && CURRENT_USER.sites) ? CURRENT_USER.sites : [];
+  if (sites.length < 2) return "";
+  const tabBtn = (active, label, dataAttr) => `<div data-dbtab="${esc(dataAttr)}"
+    style="padding:8px 14px;font-size:13px;cursor:pointer;${active
+      ? "color:var(--text);font-weight:600;border-bottom:2px solid var(--green)"
+      : "color:var(--muted)"}">${label}</div>`;
+  const siteTabs = sites.map((s) => tabBtn(COMBINED_PREVIEW_SITE === s.code, esc(s.label), `site:${s.code}`)).join("");
+  return `<div style="display:flex;gap:6px;margin-bottom:14px;border-bottom:1px solid var(--border)">
+    ${siteTabs}
+    ${tabBtn(COMBINED_PREVIEW_SITE === null, "🌐 Tổng hợp", "combined")}
+  </div>`;
+}
+
+function wireDashboardTabBar() {
+  document.querySelectorAll("#view-dashboard [data-dbtab]").forEach((el) => {
+    el.onclick = async () => {
+      const v = el.dataset.dbtab;
+      COMBINED_PREVIEW_SITE = v === "combined" ? null : v.slice(5);
+      await renderCompanyOverviewTab();
+    };
+  });
+}
+
+function setNavCombinedMode(on) {
+  const navScroll = document.querySelector(".nav-scroll");
+  if (navScroll) navScroll.classList.toggle("nav-combined-mode", on);
+}
+
+// Màu cố định theo nhà máy — dùng xuyên suốt mọi biểu đồ của trang Tổng hợp để 1 màu luôn chỉ
+// đúng 1 nhà máy (yêu cầu người dùng 2026-12-12: "chuyển hết thành biểu đồ... không dùng số").
+const SITE_CHART_COLORS = { default: "#3498db", hl: "#2ecc71" };
+const QC_FAIL_STAGE_ORDER = [["nau", "Nấu"], ["len_men", "Lên men"], ["loc", "Lọc"], ["chiet", "Chiết"]];
+const STAGE_CHART_COLORS = ["#3498db", "#f5a623", "#9b59b6", "#e74c3c"];
+// 12 tháng + 1 cột lũy kế cuối cùng (yêu cầu người dùng 2026-12-12: "biểu đồ từ tháng 1 đến
+// tháng 12 của năm đó, và cột cuối cùng là lũy kế") — dùng chung cho mọi biểu đồ theo tháng.
+const MONTH_CHART_CATEGORIES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(m => `T${m}`).concat(["Lũy kế"]);
+
+// 1 HÀNG panel riêng (class="panel" + <h2>, mirror khung Tổng quan từng nhà máy) — MỖI chỉ tiêu
+// 1 hàng riêng, không ép chia đôi/ba với panel khác (yêu cầu người dùng 2026-12-13: "các ô này
+// mỗi ô để 1 hàng ngang đi, chia đôi thế này bé quá" + "cái này chả nhìn thấy gì cả").
+const dashRow = (panelsHtml) => `<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:stretch;margin-bottom:14px">${panelsHtml}</div>`;
+
+async function renderCompanyOverviewTab() {
+  setNavCombinedMode(true);
+  renderSiteSwitcher();
+  const caColorsCo = ["#3498db", "#f5a623", "#9b59b6"];
+  // 1 biểu đồ chiết của ĐÚNG 1 nhà máy — dùng chung cho cả 2 chế độ (Tổng hợp liệt kê cả 2
+  // cạnh nhau, xem nhanh chỉ vẽ đúng 1 cái).
+  const oneFillingChart = (s) => {
+    if (!s.ok) return `<div class="panel" style="flex:1;min-width:260px;margin-bottom:0">
+      <h2>🥫 ${esc(s.label)}</h2><div class="muted">Chưa xem được: ${esc(s.error)}</div></div>`;
+    const unit = s.report_site === "hl" ? "keg" : "lon";
+    const series = [1, 2, 3].map((ca, i) => ({
+      label: `Ca ${ca}`, color: caColorsCo[i],
+      values: [(s.report.by_ca.find(c => c.ca === ca) || {}).value || 0],
+    }));
+    const total = series.reduce((sum, ser) => sum + ser.values[0], 0);
+    return `<div class="panel" style="flex:1;min-width:260px;margin-bottom:0">
+      <h2>🥫 ${esc(s.label)} — ${unit}</h2>
+      <div class="muted" style="font-size:12px;margin-bottom:8px">Tổng ngày gần nhất: <b style="color:var(--green)">${total.toLocaleString("vi-VN")} ${unit}</b></div>
+      ${CH.groupedN(["Ngày gần nhất"], series, { unit, height: 120, fullNumbers: unit === "keg" })}
+    </div>`;
+  };
+  // 1 biểu đồ "Tháng 1→12 + Lũy kế" của ĐÚNG 1 nhà máy cho sản lượng chiết — tách riêng khỏi
+  // oneFillingChart (ngày gần nhất) vì khác trục thời gian.
+  const oneFillingCumChart = (s) => {
+    if (!s.ok || s.by_month == null) return "";
+    const unit = s.report_site === "hl" ? "keg" : "lon";
+    return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>📅 ${esc(s.label)} — sản lượng chiết theo tháng (${unit})</h2>
+      ${CH.groupedN(MONTH_CHART_CATEGORIES, [{ label: s.label, color: SITE_CHART_COLORS[s.code] || "#9b59b6",
+        values: s.by_month.concat([s.luy_ke_nam]) }], { unit, height: 150, fullNumbers: true })}
+    </div>`;
+  };
+
+  // Biểu đồ snapshot (không theo thời gian — tank đang dùng/cảnh báo đang mở NGAY LÚC NÀY,
+  // không có khái niệm "theo tháng") DÙNG CHUNG 1 khung vẽ, nhận field phẳng, vẽ grouped bar
+  // theo nhà máy (yêu cầu người dùng 2026-12-12: "chuyển hết thành biểu đồ... không dùng số").
+  const chartCard = (icon, title, categories, fields, sitesForChart, unit) => {
+    const series = sitesForChart.filter(s => s.ok).map(s => ({
+      label: s.label, color: SITE_CHART_COLORS[s.code] || "#9b59b6",
+      values: fields.map(f => s[f] || 0),
+    }));
+    return `<div class="panel" style="flex:1;min-width:300px;margin-bottom:0">
+      <h2>${icon} ${title}</h2>
+      ${series.length ? CH.groupedN(categories, series, { height: 150, fullNumbers: true, unit: unit || "" }) : '<div class="muted">Không có dữ liệu.</div>'}
+    </div>`;
+  };
+  // Mẻ nấu/Dịch nấu theo THÁNG 1→12 + cột lũy kế cuối (field *_by_month là mảng 12 phần tử, xem
+  // dashboard.py::company_overview — TÁI DÙNG monthly_production_overview()) — gộp nhiều nhà
+  // máy trong CÙNG 1 biểu đồ vì 2 chỉ tiêu này cộng được qua nhà máy (cùng đơn vị mẻ/lít).
+  // scale/decimals: đổi đơn vị quy mô lớn (vd lít -> triệu lít, yêu cầu người dùng 2026-12-13)
+  // mà KHÔNG đổi dữ liệu gốc truyền vào — chỉ chia tỉ lệ lúc vẽ, số lẻ giữ đủ để không ra toàn
+  // "0" khi số liệu còn nhỏ (dữ liệu demo/dev).
+  const monthlyChartCard = (icon, title, monthField, cumField, sitesForChart, unit, scale = 1, decimals = 0) => {
+    const series = sitesForChart.filter(s => s.ok).map(s => ({
+      label: s.label, color: SITE_CHART_COLORS[s.code] || "#9b59b6",
+      values: (s[monthField] || []).concat([s[cumField] || 0]).map(v => v / scale),
+    }));
+    return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>${icon} ${title}</h2>
+      ${series.length ? CH.groupedN(MONTH_CHART_CATEGORIES, series, { height: 150, fullNumbers: true, unit: unit || "", decimals }) : '<div class="muted">Không có dữ liệu.</div>'}
+    </div>`;
+  };
+  // Số chỉ tiêu QC FAIL theo công đoạn (Nấu/Lên men/Lọc/Chiết), theo THÁNG 1→12 + cột lũy kế
+  // cuối — vẽ RIÊNG TỪNG NHÀ MÁY (không gộp chung 1 biểu đồ với site khác) vì đã có 4 công đoạn
+  // làm series rồi, gộp thêm chiều nhà máy nữa sẽ quá rối (4 công đoạn × 2 nhà máy = 8 cột/
+  // nhóm), mirror cách tách theo nhà máy của oneFillingChart (lon/keg).
+  const stageMonthChart = (s) => {
+    if (!s.ok) return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>✅ ${esc(s.label)}</h2><div class="muted">Chưa xem được: ${esc(s.error)}</div></div>`;
+    const series = QC_FAIL_STAGE_ORDER.map(([k, label], i) => ({
+      label, color: STAGE_CHART_COLORS[i],
+      values: s.qc_fail_by_stage_by_month.map(m => m[k] || 0).concat([s.qc_fail_by_stage_nam[k] || 0]),
+    }));
+    return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>✅ ${esc(s.label)} — QC fail theo công đoạn</h2>
+      ${CH.groupedN(MONTH_CHART_CATEGORIES, series, { height: 150, fullNumbers: true })}
+    </div>`;
+  };
+  // Toàn bộ khối biểu đồ KPI (dùng chung cho "Tổng hợp" và "Xem nhanh") — chỉ khác danh sách
+  // site truyền vào (nhiều site hoặc đúng 1 site). Mỗi nhóm là 1 HÀNG panel riêng (dashGroup),
+  // không trộn nhiều cỡ panel khác nhau vào cùng 1 hàng.
+  const kpiChartsHtml = (sitesForChart) => `
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Mẻ nấu &amp; dịch nấu (theo tháng, cột cuối là lũy kế năm)</h3>
+    ${dashRow(monthlyChartCard("🔥", "Mẻ nấu", "me_nau_by_month", "me_nau_luy_ke_nam", sitesForChart))}
+    ${dashRow(monthlyChartCard("💧", "Dịch nấu", "wort_l_by_month", "wort_l_luy_ke_nam", sitesForChart, "triệu lít", 1_000_000, 2))}
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Bia đang lên men (tank) &middot; Cảnh báo cần xử lý (hiện tại)</h3>
+    ${dashRow(chartCard("🛢️", "Tank đang dùng / Tổng", ["Đang dùng", "Tổng"], ["tank_dang_dung", "tank_tong"], sitesForChart))}
+    ${dashRow(chartCard("🍺", "Lít lên men", ["Đủ ngày", "Chưa đủ ngày"], ["ferment_du_ngay_hl", "ferment_chua_du_hl"], sitesForChart, "lít"))}
+    ${dashRow(chartCard("🚨", "Cảnh báo", ["QC fail", "Hold/Release", "Deviation", "Chưa duyệt"],
+      ["qc_fail_count", "hold_count", "deviation_count", "chua_duyet_count"], sitesForChart))}
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Số chỉ tiêu QC FAIL theo công đoạn (theo tháng, cột cuối là lũy kế năm)</h3>
+    ${sitesForChart.map(s => dashRow(stageMonthChart(s))).join("")}`;
+  const fillingGroupTitle = COMBINED_PREVIEW_SITE ? "Sản lượng chiết" : "Sản lượng chiết (mỗi nhà máy 1 đơn vị riêng)";
+
+  // Site cần vẽ khung (biết TRƯỚC khi có dữ liệu, từ CURRENT_USER.sites) — để hiện đủ đầu mục
+  // + tên từng nhà máy NGAY, không phải đợi API trả về mới biết có bao nhiêu panel mà vẽ.
+  const allSites = (CURRENT_USER && CURRENT_USER.sites) || [];
+  const skeletonSites = COMBINED_PREVIEW_SITE ? allSites.filter(s => s.code === COMBINED_PREVIEW_SITE) : allSites;
+  const reportUnitOf = (code) => (code === "hl" ? "keg" : "lon");
+  const skeletonPanel = (icon, title, flexGrow, minWidth) => `<div class="panel" style="flex:${flexGrow};min-width:${minWidth}px;margin-bottom:0">
+    <h2>${icon} ${esc(title)}</h2><div class="muted">⏳ Đang tải...</div></div>`;
+  const kpiSkeletonHtml = `
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Mẻ nấu &amp; dịch nấu (theo tháng, cột cuối là lũy kế năm)</h3>
+    ${dashRow(skeletonPanel("🔥", "Mẻ nấu", 1, 420))}
+    ${dashRow(skeletonPanel("💧", "Dịch nấu", 1, 420))}
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Bia đang lên men (tank) &middot; Cảnh báo cần xử lý (hiện tại)</h3>
+    ${dashRow(skeletonPanel("🛢️", "Tank đang dùng / Tổng", 1, 300))}
+    ${dashRow(skeletonPanel("🍺", "Lít lên men", 1, 300))}
+    ${dashRow(skeletonPanel("🚨", "Cảnh báo", 1, 300))}
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Số chỉ tiêu QC FAIL theo công đoạn (theo tháng, cột cuối là lũy kế năm)</h3>
+    ${skeletonSites.map(s => dashRow(skeletonPanel("✅", `${s.label} — QC fail theo công đoạn`, 1, 420))).join("")}`;
+  // "Ngày gần nhất" (gọn, Ca1/Ca2/Ca3) gộp chung 1 hàng cho mọi nhà máy; "theo tháng" (13 cột)
+  // MỖI NHÀ MÁY 1 HÀNG RIÊNG — giống cách tách "Dịch nấu" (yêu cầu người dùng 2026-12-13:
+  // "chiết lon, chiết keg cũng phải để hẳn thành 1 hàng giống dịch nấu").
+  const fillingSkeletonHtml = `<h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">${fillingGroupTitle}</h3>
+    ${dashRow(skeletonSites.map(s => skeletonPanel("🥫", `${s.label} — ${reportUnitOf(s.code)}`, 1, 260)).join(""))}
+    ${skeletonSites.map(s => dashRow(skeletonPanel("📅", `${s.label} — sản lượng chiết theo tháng (${reportUnitOf(s.code)})`, 1, 420))).join("")}`;
+
+  // Vẽ KHUNG (toàn bộ đầu mục + tên từng nhà máy) NGAY — không chờ dữ liệu mới hiện ra, vì
+  // "Sản lượng chiết" đọc CSDL SCADA ngoài qua WAN (có lúc rất chậm, xem giải thích 2026-12-13)
+  // trong khi "Mẻ nấu/Tank/Cảnh báo/QC fail" đọc thẳng DB MES (luôn nhanh) — yêu cầu người dùng:
+  // "cái nào tính sau thì cho hiển thị sau, hiển thị toàn bộ đầu mục ra trước". 2 nguồn
+  // (company-overview/company-filling-report) tự điền vào ĐÚNG khung của nó khi xong, KHÔNG
+  // Promise.all gộp chung 1 chờ — nguồn nhanh không bị nguồn chậm kéo theo.
+  $("view-dashboard").innerHTML = `${dashboardTabBarHtml()}
+    ${COMBINED_PREVIEW_SITE ? `<div class="muted" style="font-size:12px;margin-bottom:10px">🔎 Đang xem nhanh ${esc((skeletonSites[0] || {}).label || COMBINED_PREVIEW_SITE)} — không đổi nhà máy đang chọn của phiên làm việc, chỉ đổi nội dung của đúng trang Tổng hợp này.</div>` : ""}
+    <div id="dbco_err"></div>
+    <div id="dbco_kpi">${kpiSkeletonHtml}</div>
+    <div id="dbco_filling">${fillingSkeletonHtml}</div>`;
+  wireDashboardTabBar();
+
+  GET("/reports/company-overview").then((ov) => {
+    if (!$("dbco_kpi")) return; // người dùng đã rời trang Tổng hợp trước khi tải xong
+    const sitesForChart = COMBINED_PREVIEW_SITE ? ov.sites.filter(s => s.code === COMBINED_PREVIEW_SITE) : ov.sites;
+    const anyErr = ov.sites.filter(s => !s.ok);
+    if (anyErr.length) $("dbco_err").innerHTML = `<div style="color:var(--orange,#f5a623);font-size:12px;margin-bottom:10px">⚠ Không tải được: ${anyErr.map(s => `${esc(s.label)} (${esc(s.error)})`).join(", ")} — số liệu bên dưới chỉ tính các nhà máy còn lại.</div>`;
+    $("dbco_kpi").innerHTML = kpiChartsHtml(sitesForChart);
+  }).catch((err) => { if ($("dbco_kpi")) $("dbco_kpi").innerHTML = `<div class="muted">Không tải được: ${esc(err && err.message || String(err))}</div>`; });
+
+  GET("/reports/company-filling-report").then((fr) => {
+    if (!$("dbco_filling")) return;
+    const sitesForChart = COMBINED_PREVIEW_SITE ? fr.sites.filter(s => s.code === COMBINED_PREVIEW_SITE) : fr.sites;
+    $("dbco_filling").innerHTML = `<h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">${fillingGroupTitle}</h3>
+      ${dashRow(sitesForChart.map(oneFillingChart).join(""))}
+      ${sitesForChart.map(s => dashRow(oneFillingCumChart(s))).join("")}`;
+  }).catch((err) => { if ($("dbco_filling")) $("dbco_filling").innerHTML = `<div class="muted">Không tải được sản lượng chiết: ${esc(err && err.message || String(err))}</div>`; });
+}
+
 VIEWS.dashboard = async function () {
+  if (DASHBOARD_TAB === "combined") { await renderCompanyOverviewTab(); return; }
+  setNavCombinedMode(false);
+  renderSiteSwitcher();
   const safe = async (p) => { try { return await GET(p); } catch (e) { return null; } };
   const lowYieldDays = SUB.dashboard_low_yield_days || 5;
   // "Tank đang lên men" (2 biểu đồ bên dưới) đổi nguồn sang BatchTank (pipeline "Mẻ sản xuất"
@@ -976,7 +1198,7 @@ VIEWS.dashboard = async function () {
     </div>
     <div class="panel">
       <h2>🍺 Sản lượng chiết &amp; ⚡ Điện tiêu thụ · 5 ngày gần nhất theo ca (dữ liệu SCADA thật)</h2>
-      <div class="muted" style="margin-bottom:8px">Bia lon (nguồn 30K_Report) và điện tiêu thụ (nguồn Energy/NameSys) — Nhà máy Đông Mai. Mỗi ngày có 3 cột Ca 1/Ca 2/Ca 3 — chọn ngày cuối để xem 5 ngày gần nhất tính tới ngày đó.</div>
+      <div class="muted" style="margin-bottom:8px">Bia ${CURRENT_USER && CURRENT_USER.current_site === "hl" ? "keg (nguồn Donggoi)" : "lon (nguồn 30K_Report)"} và điện tiêu thụ (nguồn Energy/NameSys) — ${esc((CURRENT_USER.sites || []).find(s => s.code === CURRENT_USER.current_site)?.label || "")}. Mỗi ngày có 3 cột Ca 1/Ca 2/Ca 3 — chọn ngày cuối để xem 5 ngày gần nhất tính tới ngày đó.</div>
       <div class="row" style="align-items:flex-end;margin-bottom:12px">
         <div class="field"><label>Ngày cuối (5 ngày gần nhất)</label><input id="db_chiet_date" type="date" value="${dbChietDate}"/></div>
         <button class="btn" id="db_chiet_apply">Xem</button>
@@ -1057,9 +1279,9 @@ function setChietTarget(key, value) {
   else localStorage.removeItem("mes_chiet_target_" + key);
 }
 
-// Tải sản lượng chiết lon (NM Đông Mai) cho 5 ngày gần nhất (kết thúc tại ngày chọn) trên
-// dashboard — dùng đúng /reports/filling-report (CSDL SCADA thật) như tab Báo cáo > Chiết
-// (lon), KHÔNG dùng số liệu MES nội bộ (BottleRecord) nữa. Mỗi ngày gọi riêng 1 request (API
+// Tải sản lượng chiết (lon Đông Mai / keg Hạ Long — xem energySite) cho 5 ngày gần nhất (kết
+// thúc tại ngày chọn) trên dashboard — dùng đúng /reports/filling-report (CSDL SCADA thật) như
+// tab Báo cáo > Chiết, KHÔNG dùng số liệu MES nội bộ (BottleRecord) nữa. Mỗi ngày gọi riêng 1 request (API
 // chỉ trả theo 1 khung 24h/3 ca) rồi gộp thành biểu đồ cột nhóm 3 series (Ca 1/2/3) x 5 ngày
 // bằng CH.groupedN. Tải SAU khi khung màn hình đã hiện — tự thoát nếu người dùng đã chuyển tab
 // trước khi tải xong.
@@ -1067,13 +1289,16 @@ async function loadDashboardChiet() {
   const stillHere = () => $("view-dashboard").classList.contains("active") && $("db_chiet_data");
   const days = lastNDates(SUB.dashboard_chiet_date, 5);
   const caColors = ["#3498db", "#f5a623", "#9b59b6"];
+  // filling_external.py/energy_external.py dùng mã site riêng ("dm"/"hl"), khác mã site đa nhà máy
+  // (CURRENT_USER.current_site = "default"/"hl") — chỉ "hl" trùng nhau, Đông Mai map "default" -> "dm".
+  const energySite = (CURRENT_USER && CURRENT_USER.current_site === "hl") ? "hl" : "dm";
 
   const fetchDay = async (path, dateStr) => {
     const start = new Date(dateStr + "T06:00:00");
     const end = new Date(start); end.setDate(end.getDate() + 1);
     const dateFrom = toDTLocal(start), dateTo = toDTLocal(end);
     try {
-      const rpt = await GET(`/reports/${path}?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}`);
+      const rpt = await GET(`/reports/${path}?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}&site=${energySite}`);
       return { ok: true, rpt };
     } catch (e) { return { ok: false, error: e.message }; }
   };
@@ -1085,13 +1310,14 @@ async function loadDashboardChiet() {
     const start = new Date(days[0] + "T06:00:00");
     const end = new Date(days[days.length - 1] + "T06:00:00"); end.setDate(end.getDate() + 1);
     try {
-      const rpt = await GET(`/energy/external-ca-report?date_from=${encodeURIComponent(toDTLocal(start))}&date_to=${encodeURIComponent(toDTLocal(end))}`);
+      const rpt = await GET(`/energy/external-ca-report?date_from=${encodeURIComponent(toDTLocal(start))}&date_to=${encodeURIComponent(toDTLocal(end))}&site=${energySite}`);
       return { ok: true, rpt };
     } catch (e) { return { ok: false, error: e.message }; }
   };
-  const [lonDays, energyRange] = await Promise.all([
+  const [lonDays, energyRange, opsSettingsDash] = await Promise.all([
     Promise.all(days.map(d => fetchDay("filling-report", d))),
     fetchEnergyRange(),
+    GET("/ops-settings").catch(() => ({})),
   ]);
   // Chuyển by_day_station (1 mảng cho cả khoảng) thành 1 kết quả/ngày để dùng chung khuôn
   // "results" (giống lonDays) — ngày không có dữ liệu vẫn hiện cột 0, không rớt hẳn khỏi biểu đồ.
@@ -1139,13 +1365,24 @@ async function loadDashboardChiet() {
       </div>
       ${anyGap ? `<div style="color:var(--orange,#f5a623);font-size:12px;margin-bottom:6px">⚠ Có khoảng trống dữ liệu trong CSDL nguồn ở 1+ ngày/ca.</div>` : ""}
       <div class="muted" style="font-size:12px;margin-bottom:4px">Tổng 5 ngày: <b style="color:var(--green)">${grandTotal.toLocaleString("vi-VN")} ${esc(unit)}</b></div>
-      <div data-chiet-chart="${key}">${CH.groupedN(dayLabels, series, { unit, height: 130, target: chietTarget(key) })}</div>
+      <div data-chiet-chart="${key}">${CH.groupedN(dayLabels, series, { unit, height: 130, target: chietTarget(key), fullNumbers: unit === "keg" })}</div>
     </div>`;
   };
 
+  // Tên dây chuyền/trạm điện riêng theo từng nhà máy — khai ở Danh mục › Cài đặt vận hành
+  // (yêu cầu người dùng 2026-12-13, xem models/brewing.py::OpsSetting.filling_line_label).
+  // Chưa đặt (nhà máy mới, vd Hạ Long lúc chưa cấu hình) -> hiện placeholder nhắc đặt tên,
+  // KHÔNG tự hiện tên của Đông Mai.
+  const fillingLineTitle = opsSettingsDash.filling_line_label
+    ? `🥫 ${opsSettingsDash.filling_line_label}` : "🥫 Dây chuyền chiết (chưa đặt tên)";
+  const energyStationTitle = opsSettingsDash.energy_station_label
+    ? `⚡ Điện tiêu thụ (${opsSettingsDash.energy_station_label})` : "⚡ Điện tiêu thụ (chưa đặt tên trạm)";
+  const sitePlantNote = currentSiteLabel();
+  // Đông Mai đếm lon (30K_Report), Hạ Long đếm keg (Donggoi) — xem filling_external.py.
+  const fillingUnit = energySite === "hl" ? "keg" : "lon";
   $("db_chiet_data").innerHTML = `<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:stretch">
-    <div style="flex:1;min-width:280px">${block("lon", "🥫 Dây chuyền 30.000 lon/giờ", "NM Đông Mai", "lon", lonDays)}</div>
-    <div style="flex:1;min-width:280px">${block("energy", "⚡ Điện tiêu thụ (Trạm 1250KVA + Trạm 560KVA)", "NM Đông Mai", "kWh", energyDays)}</div>
+    <div style="flex:1;min-width:280px">${block("lon", fillingLineTitle, sitePlantNote, fillingUnit, lonDays)}</div>
+    <div style="flex:1;min-width:280px">${block("energy", energyStationTitle, sitePlantNote, "kWh", energyDays)}</div>
   </div>`;
   document.querySelectorAll("#db_chiet_data [data-goto-intg]").forEach(b => b.onclick = () => gotoView("integration", "dbconn"));
   // Đổi target chỉ vẽ lại đúng SVG của biểu đồ đó (dùng lại results đã tải theo blockData,
@@ -1160,7 +1397,7 @@ async function loadDashboardChiet() {
         values: results.map(r => r.ok ? ((r.rpt.by_ca.find(c => c.ca === ca) || {}).value || 0) : 0),
       }));
       const chartEl = document.querySelector(`#db_chiet_data [data-chiet-chart="${key}"]`);
-      if (chartEl) chartEl.innerHTML = CH.groupedN(dayLabels, series, { unit, height: 130, target: chietTarget(key) });
+      if (chartEl) chartEl.innerHTML = CH.groupedN(dayLabels, series, { unit, height: 130, target: chietTarget(key), fullNumbers: unit === "keg" });
     };
   });
 }
@@ -4621,7 +4858,12 @@ function renderPkWmsAllocUi(packLotId, specs, caTotal, existingAllocations, unit
       toast("Đã xóa dòng phân bổ");
       render();
     }));
-    document.querySelectorAll("[data-wmsallocrelease]").forEach(b => b.onclick = () => guard(async () => {
+    // guardBtn (không phải guard thường) — vô hiệu hoá nút NGAY khi bấm, trước khi request
+    // chạy xong, chặn double-click/bấm lại khi request trước đang chậm ở phía người dùng
+    // (lớp bảo vệ UX, lớp chặn THẬT nằm ở khoá hàng phía server — xem
+    // batch_pipeline.py::release_pack_lot_allocation + common.py::lock_for_update — sự cố
+    // production 2026-12-12 do thiếu cả 2 lớp này).
+    document.querySelectorAll("[data-wmsallocrelease]").forEach(b => b.onclick = () => guardBtn(b, async () => {
       const row = rows[parseInt(b.dataset.wmsallocrelease, 10)];
       if (!row.locId) {
         toast("Chưa chọn vị trí kho — không thể duyệt nhập kho thành phẩm.", "err");
@@ -8788,35 +9030,71 @@ function groupMemberFifoBadgeHtml(materialId, memberIds, allLots) {
   const bestMat = REQ_CACHE.matById[best];
   return `<span class="badge on_hold" title="Mã ${esc(bestMat ? bestMat.code : best)} đang có lô cũ hơn">⚠ Còn mã khác cũ hơn trong nhóm</span>`;
 }
+// Lô khả dụng của 1 vật tư tại Kho công ty tính theo "Ngày đề nghị nhận kho" (as-of), ĐỐI CHIẾU
+// với tồn THẬT hôm nay — dùng chung cho requestLotOptionsHtml/requestFifoPlan/"+ Thêm lô khác".
+//
+// `asOfLots` (nếu có — từ /warehouse/stock/as-of/lots, DỰNG LẠI đúng tồn tại NGÀY đề nghị từ lịch
+// sử StockMovement, mirror services/warehouse.py::_stock_at_company_as_of) THAY cho lọc `allLots`
+// (tồn HIỆN TẠI hôm nay) theo `created_at <= asOf` — lọc kiểu cũ SAI khi lô đã tồn tại đúng ngày
+// đề nghị (quá khứ) nhưng từ đó tới NAY đã bị dùng hết cho việc khác (thật, không phải lỗi): tồn
+// hiện tại = 0 dù tồn tại đúng ngày đề nghị vẫn còn, khiến dropdown báo "không có lô nào" sai
+// (yêu cầu người dùng 2026-11-26: "Tồn kho còn nhưng cứ báo thiếu").
+//
+// Nhưng tồn tại-đến-ngày-đề-nghị KHÔNG đồng nghĩa còn chuyển được THẬT hôm nay — phiếu khai lùi
+// ngày để pending càng lâu, lô "cũ nhất" as-of đó càng dễ đã bị CÁC PHIẾU KHÁC (xử lý đúng lúc,
+// không lùi ngày) dùng hết sạch từ đó tới nay; `_transfer_lot` so với tồn THẬT của đúng lô nên
+// luôn chặn "Số lượng chuyển không hợp lệ (tồn 0 Kg)" dù đã nhập Lý do khác FIFO. Nếu TOÀN BỘ lô
+// hợp lệ as-of đều rơi vào cảnh này, dropdown cũ không còn lựa chọn nào xuất được thật (bug thực
+// tế 2026-12-03, phiếu DN-20261125-35E9A/2NP01: 2 lựa chọn as-of duy nhất — TD-KCT-07/2026-00178
+// — đều đã dùng hết ở Kho công ty từ 10/10/2026). Đánh dấu `dead:true` cho các lô này (vẫn hiện
+// ra, disabled, để thủ kho hiểu vì sao bị báo "khác FIFO") và HỢP THÊM các lô đang THỰC SỰ còn
+// tồn hôm nay (dù nhập sau ngày đề nghị) để luôn có ít nhất 1 lựa chọn chọn được + xuất được thật
+// (chấp nhận phải nhập Lý do vì chắc chắn không phải lô as-of cũ nhất nữa).
+function _requestLotCandidates(materialId, allLots, asOfDate, asOfLots) {
+  const matchesMat = l => l.material_id === materialId && !/phân xưởng/i.test(l.location || "");
+  const useAsOf = !!(asOfDate && asOfLots);
+  const asOf = (asOfDate && !asOfLots) ? new Date(asOfDate) : null;
+  const realById = new Map(allLots.filter(matchesMat).map(l => [l.lot_id, l]));
+  const byId = new Map();
+  for (const l of (useAsOf ? asOfLots : allLots)) {
+    if (!matchesMat(l) || !(l.quantity > 0)) continue;
+    if (!useAsOf && asOf && new Date(l.created_at) > asOf) continue;
+    const real = realById.get(l.lot_id);
+    const dead = useAsOf && !(real && real.quantity > 1e-9);
+    // Lô còn dùng được thật -> hiện đúng tồn THẬT hôm nay (có thể đã khác as-of vì phiếu khác đã
+    // rút bớt); lô đã dùng hết thật -> vẫn hiện tồn as-of cũ để biết nó TỪNG có bao nhiêu.
+    byId.set(l.lot_id, { ...l, quantity: dead ? l.quantity : (real ? real.quantity : l.quantity), dead });
+  }
+  if (useAsOf) {
+    for (const [lotId, real] of realById) {
+      if (!byId.has(lotId) && real.quantity > 0) byId.set(lotId, { ...real, dead: false });
+    }
+  }
+  return [...byId.values()].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+}
+
 // Danh sách lô khả dụng của 1 vật tư tại Kho công ty, sắp theo FIFO (cũ nhất trước) — dùng để
 // dựng <select> chọn lô ngay trong bảng dòng đề nghị (đỡ phải mở modal riêng cho từng dòng).
 function requestLotOptionsHtml(materialId, allLots, selectedLotId, asOfDate, asOfLots) {
-  // asOfDate (r.requested_receipt_date): loại bỏ lô Nhập kho SAU ngày đề nghị nhận — hiện lô đó
-  // ra vẫn chọn được sẽ bị backend chặn khi bấm "Xuất dòng này" (fulfill_request_line đã kiểm
-  // tra as-of, xem services/warehouse.py), nhưng để lộ trong dropdown vẫn gây hiểu nhầm "đủ
-  // hàng" và mất công thủ kho chọn nhầm rồi mới thấy lỗi — yêu cầu người dùng 2026-09-19: "bạn
-  // không được cho hiện ra như vậy chứ, bạn hiện ra người sử dụng chọn vào thì sao".
-  //
-  // `asOfLots` (nếu có — từ /warehouse/stock/as-of/lots, DỰNG LẠI đúng tồn tại NGÀY đề nghị từ
-  // lịch sử StockMovement, mirror services/warehouse.py::_stock_at_company_as_of) THAY cho lọc
-  // `allLots` (tồn HIỆN TẠI hôm nay) theo `created_at <= asOf` — lọc kiểu cũ SAI khi lô đã tồn
-  // tại đúng ngày đề nghị (quá khứ) nhưng từ đó tới NAY đã bị dùng hết cho việc khác (thật,
-  // không phải lỗi): tồn hiện tại = 0 dù tồn tại đúng ngày đề nghị vẫn còn, khiến dropdown báo
-  // "không có lô nào" sai (yêu cầu người dùng 2026-11-26: "Tồn kho còn nhưng cứ báo thiếu").
-  const source = (asOfDate && asOfLots) ? asOfLots : allLots;
-  const asOf = (!asOfLots && asOfDate) ? new Date(asOfDate) : null;
-  const avail = source.filter(l => l.material_id === materialId && l.quantity > 0 && !/phân xưởng/i.test(l.location || "")
-    && (!asOf || new Date(l.created_at) <= asOf))
-    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  const avail = _requestLotCandidates(materialId, allLots, asOfDate, asOfLots);
   if (!avail.length) {
     const msg = asOfDate ? "(không có lô nào đã Nhập kho tính đến ngày đề nghị)" : "(không còn lô khả dụng)";
     return { html: `<option value="">${msg}</option>`, defaultId: "", fifoFirstId: "" };
   }
-  const defaultId = selectedLotId && avail.some(l => l.lot_id === selectedLotId) ? selectedLotId : avail[0].lot_id;
-  const html = avail.map((l, i) => `<option value="${l.lot_id}" ${l.lot_id === defaultId ? "selected" : ""}>` +
-    `${esc(l.lot_code)} (${l.quantity}${l.uom}, nhập ${fmt(l.created_at)})${i === 0 ? " — FIFO, lô cũ nhất" : ""}` +
-    `${l.status === "on_hold" ? " — CHỜ DUYỆT QC" : ""}</option>`).join("");
-  return { html, defaultId, fifoFirstId: avail[0].lot_id };
+  // Mặc định chọn lô CÒN DÙNG ĐƯỢC THẬT đầu tiên theo FIFO (not dead) — tránh mặc định rơi đúng
+  // lô as-of đã dùng hết, bấm "Xuất dòng này" chắc chắn báo lỗi hết hàng ngay lần đầu.
+  const pickable = avail.filter(l => !l.dead);
+  const fifoFirst = pickable[0] || avail[0];
+  const defaultId = selectedLotId && avail.some(l => l.lot_id === selectedLotId && !l.dead)
+    ? selectedLotId : fifoFirst.lot_id;
+  const html = avail.map(l => {
+    const isFifo = l.lot_id === fifoFirst.lot_id;
+    return `<option value="${l.lot_id}" ${l.lot_id === defaultId ? "selected" : ""} ${l.dead ? "disabled" : ""}>` +
+      `${esc(l.lot_code)} (${l.quantity}${esc(l.uom)}, nhập ${fmt(l.created_at)})${isFifo ? " — FIFO, lô cũ nhất" : ""}` +
+      `${l.dead ? " — ĐÃ DÙNG HẾT, không thể chọn" : ""}` +
+      `${l.status === "on_hold" ? " — CHỜ DUYỆT QC" : ""}</option>`;
+  }).join("");
+  return { html, defaultId, fifoFirstId: fifoFirst.lot_id };
 }
 
 // Kế hoạch cấp XUYÊN SUỐT nhiều lô (FIFO/lô cũ nhất trước) cho 1 dòng đề nghị — mirror
@@ -8825,14 +9103,12 @@ function requestLotOptionsHtml(materialId, allLots, selectedLotId, asOfDate, asO
 // cần lấy thêm theo fifo tiếp theo" (lô cũ nhất không đủ 1 mình thì tự động chia sang lô kế
 // tiếp thay vì chỉ hiện đúng 1 lô rồi báo thiếu). Tính HOÀN TOÀN ở client từ `allLots` đã tải
 // sẵn (đủ dữ liệu: quantity/created_at/location), không cần gọi thêm API — trừ khi có `asOfLots`
-// (xem requestLotOptionsHtml ở trên) thì dùng đúng tồn DỰNG LẠI tại ngày đề nghị thay vì tồn
-// hiện tại, tránh báo thiếu sai khi lô cũ đã dùng hết cho việc khác SAU ngày đề nghị.
+// (xem _requestLotCandidates ở trên) thì dùng đúng tồn DỰNG LẠI tại ngày đề nghị thay vì tồn
+// hiện tại, tránh báo thiếu sai khi lô cũ đã dùng hết cho việc khác SAU ngày đề nghị — bỏ qua
+// hẳn các lô `dead` (as-of còn nhưng tồn THẬT hôm nay đã về 0) khỏi phần tự lập kế hoạch, vì
+// "Duyệt cả phiếu" gọi fulfill y hệt tay, vẫn bị transfer() thật chặn "tồn 0".
 function requestFifoPlan(materialId, allLots, neededQty, asOfDate, asOfLots) {
-  const source = (asOfDate && asOfLots) ? asOfLots : allLots;
-  const asOf = (!asOfLots && asOfDate) ? new Date(asOfDate) : null;
-  const avail = source.filter(l => l.material_id === materialId && l.quantity > 0 && !/phân xưởng/i.test(l.location || "")
-    && (!asOf || new Date(l.created_at) <= asOf))
-    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  const avail = _requestLotCandidates(materialId, allLots, asOfDate, asOfLots).filter(l => !l.dead);
   const plan = [];
   let remaining = Math.round(neededQty * 10000) / 10000;
   for (const lot of avail) {
@@ -9194,11 +9470,7 @@ function wireRequestBlockActions() {
     // asOfLots (nếu có): tồn DỰNG LẠI đúng ngày đề nghị (xem requestLotOptionsHtml) thay vì tồn
     // hiện tại — mirror cùng fix 2026-11-26.
     const asOfLots = (reqDate && WH_CACHE.asOfLotsByDate) ? WH_CACHE.asOfLotsByDate[reqDate] : null;
-    const source = (reqDate && asOfLots) ? asOfLots : allLots;
-    const asOf = (!asOfLots && reqDate) ? new Date(reqDate) : null;
-    const avail = source.filter(l => l.material_id === materialId && l.quantity > 0 && !/phân xưởng/i.test(l.location || "")
-      && (!asOf || new Date(l.created_at) <= asOf))
-      .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    const avail = _requestLotCandidates(materialId, allLots, reqDate, asOfLots).filter(l => !l.dead);
     const nextLot = avail.find(l => !usedLotIds.has(l.lot_id));
     if (!nextLot) { toast("Không còn lô nào khác của vật tư này để chọn.", "err"); return; }
     const pi = Math.max(...existingSels.map(s => parseInt(s.dataset.pi, 10))) + 1;
@@ -10782,8 +11054,12 @@ async function printWarehouseIssueSlip(shipment) {
 // ================= NĂNG LƯỢNG =================
 VIEWS.energy = async function () {
   const sec = SUB.energy || "report_dm";
+  // energy_external.py dùng mã site riêng ("dm"/"hl"), khác mã site đa nhà máy
+  // (CURRENT_USER.current_site = "default"/"hl") — chỉ "hl" trùng nhau, Đông Mai map "default" -> "dm".
+  const energySite = (CURRENT_USER && CURRENT_USER.current_site === "hl") ? "hl" : "dm";
+  const energySiteLabel = (CURRENT_USER.sites || []).find(s => s.code === CURRENT_USER.current_site)?.label || "Đông Mai";
   const sections = [
-    { key: "report_dm", label: "Báo cáo NL - Đông Mai" },
+    { key: "report_dm", label: "Báo cáo điện (AED)" },
     { key: "daily", label: "Biểu đồ ngày" },
     { key: "month", label: "Tổng hợp tháng" },
     { key: "update", label: "Cập nhật số liệu" }, { key: "dm", label: "Danh mục" },
@@ -10793,8 +11069,8 @@ VIEWS.energy = async function () {
   if (sec === "report_dm") {
     // Hiện khung màn hình điện SCADA NGAY (không đợi CSDL ngoài) — dữ liệu tải bất đồng bộ
     // sau, đổ vào #elec_data khi xong.
-    const site = "dm";
-    const siteLabel = "Đông Mai";
+    const site = energySite;
+    const siteLabel = energySiteLabel;
     const eFrom = SUB[`energy_ext_from_${site}`] || "";
     const eTo = SUB[`energy_ext_to_${site}`] || "";
     const eGb = SUB[`energy_ext_gb_${site}`] || "day";
@@ -10877,7 +11153,7 @@ VIEWS.energy = async function () {
   wireSubnav("energy"); wireSearch();
   if (sec === "month") wirePaginate("t_energymonth", 10);
   if (sec === "report_dm") {
-    const site = "dm";
+    const site = energySite;
     $("erp_apply").onclick = () => {
       SUB[`energy_ext_from_${site}`] = $("erp_from").value; SUB[`energy_ext_to_${site}`] = $("erp_to").value;
       SUB[`energy_ext_gb_${site}`] = $("erp_gb").value;
@@ -11571,21 +11847,33 @@ function riceKettleCard(s) { return equipmentCard("Nồi gạo", "/img/noi_gao.p
 // Nồi lắng xoáy/trung gian dùng ảnh riêng (yêu cầu người dùng 2026-11-01) — hình dáng khác hẳn
 // nồi hình trụ-đáy côn chứa gạo (lắng xoáy rộng-thấp có bọt+xoáy ở bề mặt, trung gian là bồn trơn
 // không có vùng dịch màu vàng) nên overlay:false như Chuyển dịch lạnh nhanh, tránh đè chữ sai chỗ.
-const BREW_LINE_EQUIPMENT = (n) => n === 1 ? [
-  { id: 2, name: `Nồi malt 1`, img: "/img/noi_gao.png", overlay: true },
-  { id: 3, name: `Nồi lọc 1`, img: "/img/noi_loc.png", overlay: true, overlayPos: { top: 44, right: "50%" }, extraMetric: "ebc" },
-  { id: 4, name: `Nồi trung gian 1`, img: "/img/noi_trung_gian.png", overlay: false },
-  { id: 5, name: `Nồi sôi hoa 1`, img: "/img/noi_soi_hoa.png", overlay: true, overlayPos: { top: 64 } },
-  { id: 6, name: `Nồi lắng xoáy 1`, img: "/img/noi_lang_xoay.png", overlay: true, overlayPos: { top: 70 }, extraMetric: "flow" },
-  { id: 7, name: `Chuyển dịch lạnh nhanh 1`, img: "/img/chuyen_dich_lanh_nhanh.png", overlay: true, overlayPos: { top: 28 }, extraMetric: "airflow", showBatchInfo: false },
-] : [
-  { id: 8, name: `Nồi malt 2`, img: "/img/noi_gao.png", overlay: true },
-  { id: 9, name: `Nồi lọc 2`, img: "/img/noi_loc.png", overlay: true, overlayPos: { top: 44, right: "50%" }, extraMetric: "ebc" },
-  { id: 10, name: `Nồi trung gian 2`, img: "/img/noi_trung_gian.png", overlay: false },
-  { id: 11, name: `Nồi sôi hoa 2`, img: "/img/noi_soi_hoa.png", overlay: true, overlayPos: { top: 64 } },
-  { id: 12, name: `Nồi lắng xoáy 2`, img: "/img/noi_lang_xoay.png", overlay: true, overlayPos: { top: 70 }, extraMetric: "flow" },
-  { id: 13, name: `Chuyển dịch lạnh nhanh 2`, img: "/img/chuyen_dich_lanh_nhanh.png", overlay: true, overlayPos: { top: 28 }, extraMetric: "airflow", showBatchInfo: false },
-];
+//
+// Cấu trúc này (bao nhiêu dây, bao nhiêu nồi/dây, ảnh/overlay từng nồi) là ĐẶC THÙ VẬT LÝ của
+// riêng nhà máy Đông Mai — không suy ra/tái dùng được cho nhà máy khác (yêu cầu người dùng
+// 2026-12-12: "các bước nhà máy hạ long chưa chắc đã giống... viết riêng ra, tự lọc lấy nhà máy").
+// Khác với Ánh xạ SCADA (chỉ đổi TÊN hiển thị cho đúng ID — admin tự khai qua UI), cấu trúc
+// DÂY/NỒI/ẢNH này phải viết cứng riêng từng nhà máy ngay trong code, vì không có nơi nào trong
+// CSDL lưu đủ thông tin "nồi nào thuộc dây nào, hình dạng gì" để suy ra tự động. Nhà máy nào
+// chưa có khoá riêng ở đây (vd "hl") thì ẩn hẳn panel — KHÔNG suy diễn/dùng tạm cấu trúc Đông
+// Mai, tránh hiện sai thiết bị không tồn tại.
+const BREW_LINE_EQUIPMENT_BY_SITE = {
+  dm: (n) => n === 1 ? [
+    { id: 2, name: `Nồi malt 1`, img: "/img/noi_gao.png", overlay: true },
+    { id: 3, name: `Nồi lọc 1`, img: "/img/noi_loc.png", overlay: true, overlayPos: { top: 44, right: "50%" }, extraMetric: "ebc" },
+    { id: 4, name: `Nồi trung gian 1`, img: "/img/noi_trung_gian.png", overlay: false },
+    { id: 5, name: `Nồi sôi hoa 1`, img: "/img/noi_soi_hoa.png", overlay: true, overlayPos: { top: 64 } },
+    { id: 6, name: `Nồi lắng xoáy 1`, img: "/img/noi_lang_xoay.png", overlay: true, overlayPos: { top: 70 }, extraMetric: "flow" },
+    { id: 7, name: `Chuyển dịch lạnh nhanh 1`, img: "/img/chuyen_dich_lanh_nhanh.png", overlay: true, overlayPos: { top: 28 }, extraMetric: "airflow", showBatchInfo: false },
+  ] : [
+    { id: 8, name: `Nồi malt 2`, img: "/img/noi_gao.png", overlay: true },
+    { id: 9, name: `Nồi lọc 2`, img: "/img/noi_loc.png", overlay: true, overlayPos: { top: 44, right: "50%" }, extraMetric: "ebc" },
+    { id: 10, name: `Nồi trung gian 2`, img: "/img/noi_trung_gian.png", overlay: false },
+    { id: 11, name: `Nồi sôi hoa 2`, img: "/img/noi_soi_hoa.png", overlay: true, overlayPos: { top: 64 } },
+    { id: 12, name: `Nồi lắng xoáy 2`, img: "/img/noi_lang_xoay.png", overlay: true, overlayPos: { top: 70 }, extraMetric: "flow" },
+    { id: 13, name: `Chuyển dịch lạnh nhanh 2`, img: "/img/chuyen_dich_lanh_nhanh.png", overlay: true, overlayPos: { top: 28 }, extraMetric: "airflow", showBatchInfo: false },
+  ],
+  // "hl": chưa khai — thêm khi biết đúng cấu trúc dây/nồi thật của Hạ Long (xem VIEWS.realtime).
+};
 function brewLineFlowRow(equipments, statusById) {
   // align-items:flex-start — mỗi thẻ thiết bị cao thấp khác nhau tuỳ dữ liệu/loại (VD Chuyển
   // dịch lạnh nhanh không có bảng Recipe Operation/Order-Batch-Year nên thấp hẳn) — căn giữa
@@ -11604,9 +11892,18 @@ function brewLineFlowRow(equipments, statusById) {
 
 // ================= REALTIME (trạm quan trắc nước thải + hệ nấu bia + máy chiết lon 30K) =================
 VIEWS.realtime = async function () {
+  // Cả 2 khối Realtime dưới đây gắn với 1 THIẾT BỊ/CẤU TRÚC VẬT LÝ CỤ THỂ của Đông Mai (hệ nấu
+  // dùng đúng cấu trúc dây/nồi khai ở BREW_LINE_EQUIPMENT_BY_SITE; máy chiết "30K" là 1 máy cụ
+  // thể) — nhà máy khác (vd Hạ Long) chưa chắc có cấu trúc/máy tương đương, nên PHẢI tự lọc theo
+  // nhà máy đang chọn, ẩn rõ ràng khi chưa biết thay vì đoán/dùng tạm dữ liệu Đông Mai (yêu cầu
+  // người dùng 2026-12-12; mirror quyết định "ẩn Trạng thái máy chiết 30K cho Hạ Long" cùng ngày).
+  const rtSite = (CURRENT_USER && CURRENT_USER.current_site === "hl") ? "hl" : "dm";
+  const riceLineFn = BREW_LINE_EQUIPMENT_BY_SITE[rtSite];
+  const has30k = rtSite === "dm";   // chưa có bảng/máy tương đương cho site khác — xem comment trên
   $("view-realtime").innerHTML = `
+    ${riceLineFn ? `
     <div class="panel"><h2>🍚 Realtime hệ nấu bia <span id="rtrice_clock" class="muted"></span></h2>
-      <div class="muted">Dữ liệu thật từ SCADA hệ nấu (nhà máy Đông Mai), qua kết nối <code class="k">CSDL_NL_ĐM</code> (WAN). Tự cập nhật mỗi giây. Nồi gạo dùng chung cho cả 2 dây (bảng <code class="k">Brewhouse_Realtime</code>).</div>
+      <div class="muted">Dữ liệu thật từ SCADA hệ nấu (${esc(currentSiteLabel())}), qua kết nối <code class="k">CSDL_NL_ĐM</code> (WAN). Tự cập nhật mỗi giây. Nồi gạo dùng chung cho cả 2 dây (bảng <code class="k">Brewhouse_Realtime</code>).</div>
       <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:12px">
         <div id="rtrice_body" class="muted">Đang tải…</div>
         <div style="flex:1;min-width:280px;display:flex;flex-direction:column;gap:12px">
@@ -11614,18 +11911,26 @@ VIEWS.realtime = async function () {
           <div><h3 style="margin:0 0 6px">Dây nấu 2</h3><div id="rtrice_line2" class="muted">Đang tải…</div></div>
         </div>
       </div>
-    </div>
+    </div>` : `
+    <div class="panel"><h2>🍚 Realtime hệ nấu bia</h2>
+      <div class="muted">Chưa cấu hình cấu trúc dây/nồi SCADA cho ${esc(currentSiteLabel())} — cần biết đúng số dây nấu, số nồi mỗi dây trước khi hiển thị (tránh đoán sai cấu trúc).</div>
+    </div>`}
+    ${has30k ? `
     <div class="panel"><h2>🥫 Máy chiết lon 30K — Realtime <span id="rt30k_clock" class="muted"></span></h2>
-      <div class="muted">Dữ liệu thật từ SCADA máy chiết lon "30K" (nhà máy Đông Mai) — bảng <code class="k">30K_Realtime</code>, qua kết nối <code class="k">CSDL_NL_ĐM</code> (WAN). Tự cập nhật mỗi giây.</div>
+      <div class="muted">Dữ liệu thật từ SCADA máy chiết lon "30K" (${esc(currentSiteLabel())}) — bảng <code class="k">30K_Realtime</code>, qua kết nối <code class="k">CSDL_NL_ĐM</code> (WAN). Tự cập nhật mỗi giây.</div>
       <div id="rt30k_body" class="muted" style="margin-top:12px">Đang tải…</div>
-    </div>`;
+    </div>` : `
+    <div class="panel"><h2>🥫 Máy chiết lon 30K — Realtime</h2>
+      <div class="muted">${esc(currentSiteLabel())} không có máy "30K" (đây là tên 1 máy chiết lon cụ thể của Đông Mai).</div>
+    </div>`}`;
   let rtRiceBusy = false;
   const refreshRice = async () => {
+    if (!riceLineFn) return;
     if (rtRiceBusy) return;
     rtRiceBusy = true;
     try {
       let o;
-      try { o = await GET("/reports/brewhouse-overview"); }
+      try { o = await GET(`/reports/brewhouse-overview?site=${rtSite}`); }
       catch (e) {
         $("rtrice_clock").textContent = "· cập nhật " + new Date().toLocaleTimeString("vi-VN");
         const msg = `<div class="muted" style="color:var(--red)">Không lấy được dữ liệu từ SCADA: ${esc(e.message)}</div>`;
@@ -11639,14 +11944,17 @@ VIEWS.realtime = async function () {
         return;
       }
       $("rtrice_body").innerHTML = riceKettleCard(o.equipment[1] || {});
-      $("rtrice_line1").innerHTML = brewLineFlowRow(BREW_LINE_EQUIPMENT(1), o.equipment);
-      $("rtrice_line2").innerHTML = brewLineFlowRow(BREW_LINE_EQUIPMENT(2), o.equipment);
+      $("rtrice_line1").innerHTML = brewLineFlowRow(riceLineFn(1), o.equipment);
+      $("rtrice_line2").innerHTML = brewLineFlowRow(riceLineFn(2), o.equipment);
     } finally { rtRiceBusy = false; }
   };
-  await refreshRice();
-  window.__rtRice = setInterval(() => { refreshRice(); }, 1000);
+  if (riceLineFn) {
+    await refreshRice();
+    window.__rtRice = setInterval(() => { refreshRice(); }, 1000);
+  }
   let rt30kBusy = false;
   const refresh30k = async () => {
+    if (!has30k) return;
     if (rt30kBusy) return;   // kết nối WAN có thể chậm — không gọi chồng lượt trước chưa xong
     rt30kBusy = true;
     try {
@@ -11675,8 +11983,10 @@ VIEWS.realtime = async function () {
         <div class="muted" style="margin-top:8px">Bản ghi SCADA lúc: ${s.last_update ? fmt(s.last_update) : "—"} · Kết nối: <code class="k">${esc(s.connection_name)}</code></div>`;
     } finally { rt30kBusy = false; }
   };
-  await refresh30k();
-  window.__rt30k = setInterval(() => { refresh30k(); }, 1000);
+  if (has30k) {
+    await refresh30k();
+    window.__rt30k = setInterval(() => { refresh30k(); }, 1000);
+  }
 };
 
 // ================= TRỢ LÝ AI =================
@@ -11861,9 +12171,12 @@ VIEWS.ai = async function () {
 VIEWS.integration = async function () {
   const isAdmin = CURRENT_USER && CURRENT_USER.role === "admin";
   const itgTab = SUB.integration || "gateway";
-  let keys = [], hooks = [], sqlConns = [];
+  let keys = [], hooks = [], sqlConns = [], txngConfig = null, txngLog = [], scadaEquipment = [], scadaStepLabels = [], scadaFieldMapping = [];
   if (isAdmin) {
-    [keys, hooks, sqlConns] = await Promise.all([GET("/integration/keys"), GET("/integration/webhooks"), GET("/integration/connections")]);
+    [keys, hooks, sqlConns, txngConfig, txngLog, scadaEquipment, scadaStepLabels, scadaFieldMapping] = await Promise.all([GET("/integration/keys"), GET("/integration/webhooks"), GET("/integration/connections"),
+      GET("/integration/txng/config"), GET("/integration/txng/sync-log?limit=50"),
+      GET("/integration/scada-mapping/equipment?site=dm&domain=brewhouse"), GET("/integration/scada-mapping/step-labels?site=dm&domain=brewhouse"),
+      GET("/integration/scada-mapping/field-mapping?site=dm&domain=filling_30k")]);
   }
   const manifest = await GET("/ai/tools");
   $("view-integration").innerHTML = `
@@ -11871,8 +12184,59 @@ VIEWS.integration = async function () {
       <a href="#" data-itg="gateway" class="${itgTab === "gateway" ? "active" : ""}">Cổng API & Webhook</a>
       <a href="#" data-itg="import" class="${itgTab === "import" ? "active" : ""}">📥 Tích hợp dữ liệu (Import)</a>
       <a href="#" data-itg="dbconn" class="${itgTab === "dbconn" ? "active" : ""}">🗄️ Kết nối CSDL</a>
+      <a href="#" data-itg="scada" class="${itgTab === "scada" ? "active" : ""}">🏭 Ánh xạ SCADA</a>
+      <a href="#" data-itg="txng" class="${itgTab === "txng" ? "active" : ""}">🌐 Truy xuất nguồn gốc Quốc gia</a>
     </div>
     <div id="intg-import" style="display:${itgTab === "import" ? "" : "none"}"></div>
+    <div id="intg-txng" style="display:${itgTab === "txng" ? "" : "none"}">
+      <div class="panel"><h2>Kết nối Cổng Truy xuất nguồn gốc sản phẩm, hàng hóa Quốc gia</h2>
+        <div class="muted" style="margin-bottom:8px">
+          Phác thảo khung kết nối tới <code class="k">quantri.truyxuatnguongoc.gov.vn</code> (OAuth2 client_credentials).
+          Client Id/Secret do Trung tâm Mã số, Mã vạch Quốc gia cấp sau khi đăng ký kết nối (thủ tục hành chính, không làm qua API được).
+          Hiện <b>chưa</b> tự động đẩy dữ liệu từ Lệnh nấu/Mẻ sản xuất/Kho thành phẩm — chỉ mới có khung kết nối + gửi thử thủ công bên dưới,
+          cần Client Id/Secret + sandbox thật để xác nhận đúng hình dạng dữ liệu trước khi lắp vào các luồng nghiệp vụ.
+        </div>
+        ${isAdmin ? `
+        <div class="row" style="flex-wrap:wrap;align-items:flex-end">
+          <div class="field"><label><input type="checkbox" id="tx_enabled" ${txngConfig.enabled ? "checked" : ""}/> Kích hoạt</label></div>
+          <div class="field"><label>Client Id</label><input id="tx_client_id" value="${esc(txngConfig.client_id || "")}" placeholder="do Trung tâm cấp"/></div>
+          <div class="field"><label>Client Secret</label><input id="tx_client_secret" type="password" placeholder="${txngConfig.client_secret_set ? "(để trống nếu không đổi)" : "do Trung tâm cấp"}"/></div>
+          <div class="field" style="flex:1;min-width:280px"><label>SSO URL (lấy token)</label><input id="tx_sso_url" value="${esc(txngConfig.sso_url)}" style="width:100%"/></div>
+          <div class="field" style="flex:1;min-width:280px"><label>API base URL</label><input id="tx_api_base_url" value="${esc(txngConfig.api_base_url)}" style="width:100%"/></div>
+          <button class="btn" id="tx_save">Lưu cấu hình</button>
+          <button class="btn sec" id="tx_test">Kiểm tra kết nối</button>
+        </div>
+        <div class="muted" style="margin-top:4px">${txngConfig.updated_by ? `Sửa lần cuối: ${esc(txngConfig.updated_by)} · ${fmt(txngConfig.updated_at)}` : "Chưa có cấu hình."}</div>
+        <div id="tx_test_result" class="muted" style="margin-top:8px"></div>
+
+        <h3 style="margin-top:18px">Gửi thử 1 dịch vụ</h3>
+        <div class="muted" style="margin-bottom:8px">Gửi 1 payload JSON tự soạn lên Cổng (để kiểm tra khi đã có sandbox thật) — không tự lấy dữ liệu từ MES.</div>
+        <div class="row" style="flex-wrap:wrap">
+          <div class="field"><label>Dịch vụ</label><select id="tx_svc">
+            <option value="lenh_san_xuat">Lệnh sản xuất (/txng/v5/LenhSanXuat)</option>
+            <option value="che_bien_dong_goi">Sự kiện chế biến, đóng gói (/txng/v5/ChuoiSanXuat)</option>
+            <option value="kho_tong">Sự kiện kho tổng (/txng/v5/ChuoiSanXuat)</option>
+          </select></div>
+          <div class="field"><label>entity_id (mã bản ghi MES, chỉ để ghi log)</label><input id="tx_entity_id" value="test"/></div>
+        </div>
+        <div class="field"><label>Payload JSON</label><textarea id="tx_payload" rows="6" style="width:100%;font-family:monospace" placeholder='{"ngayBatDau":"2026-12-04", ...}'>{}</textarea></div>
+        <button class="btn sec" id="tx_send">Gửi thử</button>
+        <div id="tx_send_result" class="muted" style="margin-top:8px"></div>
+
+        <h3 style="margin-top:18px">Nhật ký gửi</h3>
+        <div class="tablewrap"><table id="t_txnglog">
+          <thead><tr><th>Thời gian</th><th>Dịch vụ</th><th>Đối tượng</th><th>Kết quả</th><th>Mã vết / Lỗi</th></tr></thead>
+          <tbody>${txngLog.map(l => `<tr>
+            <td class="muted">${fmt(l.created_at)}</td>
+            <td><code class="k">${esc(l.service)}</code></td>
+            <td class="muted">${esc(l.entity_type)}/${esc(l.entity_id)}</td>
+            <td>${badge(l.success ? "available" : "critical")}${l.success ? "OK" : "Lỗi"}</td>
+            <td class="muted" style="max-width:320px;white-space:normal">${esc(l.trace_code || l.error || "—")}</td>
+          </tr>`).join("") || '<tr><td colspan=5 class="muted">Chưa gửi lần nào.</td></tr>'}</tbody>
+        </table></div>
+        ` : `<div class="muted">Đăng nhập vai trò <code class="k">admin</code> để cấu hình/gửi thử.</div>`}
+      </div>
+    </div>
     <div id="intg-dbconn" style="display:${itgTab === "dbconn" ? "" : "none"}">
       <div class="panel"><h2>Kết nối CSDL SQL bên ngoài</h2>
         <div class="muted" style="margin-bottom:8px">Khai báo kết nối tới 1 CSDL SQL Server bên ngoài đã mở port — bước đầu để dùng làm nguồn tích hợp dữ liệu sau này. Mật khẩu lưu ở máy chủ, không hiển thị lại.</div>
@@ -11885,14 +12249,17 @@ VIEWS.integration = async function () {
           <div class="field"><label>Username</label><input id="sc_user" placeholder="sa"/></div>
           <div class="field"><label>Password</label><input id="sc_pass" type="password" placeholder="(để trống nếu không đổi)"/></div>
           <div class="field" style="flex:1;min-width:220px"><label>Tham số khác (tuỳ chọn)</label><input id="sc_extra" placeholder="Encrypt=yes&TrustServerCertificate=yes" style="width:100%"/></div>
+          <div class="field" style="flex:1;min-width:220px"><label>Dùng cho (purpose, tuỳ chọn)</label><input id="sc_purpose" placeholder="VD: energy_hl, filling"/></div>
           <button class="btn" id="sc_add" style="align-self:flex-end">+ Thêm kết nối</button>
         </div>
+        <div class="muted" style="margin-bottom:8px">"Dùng cho" là mã module cần gán đúng token báo lỗi hiển thị ở các màn hình báo cáo (VD "Chưa có kết nối SQL nào được gán ... purpose=\"energy_hl\"") — để trống nếu chỉ khai báo trước, gán sau.</div>
         <input class="searchbox" data-tbl="t_sqlconns" placeholder="Tìm theo tên, host, database, username..."/>
         <div class="tablewrap" style="margin-top:10px"><table id="t_sqlconns">
-          <thead><tr><th>Tên</th><th>Host:Port</th><th>Database</th><th>Username</th><th>Mật khẩu</th><th>Tham số khác</th><th>Lần test gần nhất</th><th></th></tr></thead>
+          <thead><tr><th>Tên</th><th>Host:Port</th><th>Database</th><th>Username</th><th>Mật khẩu</th><th>Dùng cho</th><th>Tham số khác</th><th>Lần test gần nhất</th><th></th></tr></thead>
           <tbody>${sqlConns.map(c => `<tr>
             <td>${esc(c.name)}</td><td class="muted">${esc(c.host)}:${c.port}</td><td>${esc(c.database_name)}</td><td>${esc(c.username)}</td>
             <td>${c.password_set ? "••••••" : '<span class="muted">(chưa đặt)</span>'}</td>
+            <td class="muted">${esc(c.purpose || "—")}</td>
             <td class="muted">${esc(c.extra_params || "—")}</td>
             <td data-sctestcell="${esc(c.connection_id)}">${c.last_tested_at ? `${badge(c.last_test_ok ? "available" : "critical")}${c.last_test_ok ? "OK" : "Lỗi"} · ${fmt(c.last_tested_at)}${c.last_test_ok === false ? `<div class="muted" style="font-size:11px;max-width:260px;white-space:normal">${esc(c.last_test_message || "")}</div>` : ""}` : '<span class="muted">Chưa test</span>'}</td>
             <td style="white-space:nowrap">
@@ -11900,10 +12267,90 @@ VIEWS.integration = async function () {
               <button class="btn sm sec" data-sctest="${esc(c.connection_id)}">Test kết nối</button>
               <button class="btn sm sec" data-scpreview="${esc(c.connection_id)}">Xem bảng</button>
               <button class="btn sm sec" data-scdel="${esc(c.connection_id)}">Xoá</button>
-            </td></tr>`).join("") || '<tr><td colspan=8 class="muted">Chưa có kết nối nào.</td></tr>'}</tbody>
+            </td></tr>`).join("") || '<tr><td colspan=9 class="muted">Chưa có kết nối nào.</td></tr>'}</tbody>
         </table></div>
         <div id="sc_test_result" class="muted" style="margin-top:8px"></div>
         ` : `<div class="muted">Đăng nhập vai trò <code class="k">admin</code> để khai báo/kiểm tra kết nối.</div>`}
+      </div>
+    </div>
+    <div id="intg-scada" style="display:${itgTab === "scada" ? "" : "none"}">
+      <div class="panel">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <h2 style="margin:0">Ánh xạ thiết bị + nhãn bước SCADA — Hệ nấu bia</h2>
+        </div>
+        <div class="muted" style="margin-bottom:8px">
+          Khai báo ID thiết bị (cột <code class="k">ID</code> trong bảng <code class="k">Brewhouse_Realtime</code>) → tên hiển thị,
+          và nhãn bước quy trình (cột <code class="k">NewStep</code>) theo từng "nhóm nhãn bước" — thay cho danh sách cứng trong code,
+          để sau này cài cho nhà máy khác chỉ cần khai lại ở đây, không phải sửa code (ánh xạ lưu riêng theo đúng database của
+          nhà máy đang chọn ở sidebar).
+        </div>
+        ${isAdmin ? `
+        <h3>Thiết bị</h3>
+        <div class="row" style="flex-wrap:wrap;align-items:flex-end">
+          <div class="field"><label>ID thiết bị</label><input id="se_id" type="number" style="width:90px"/></div>
+          <div class="field"><label>Tên hiển thị</label><input id="se_name" placeholder="VD: Nồi malt 1"/></div>
+          <div class="field"><label>Nhóm nhãn bước</label><input id="se_group" placeholder="VD: mt1" style="width:120px"/></div>
+          <div class="field"><label>Thứ tự</label><input id="se_sort" type="number" value="0" style="width:80px"/></div>
+          <button class="btn" id="se_add">+ Thêm/Sửa thiết bị</button>
+        </div>
+        <div class="tablewrap" style="margin-top:10px"><table id="t_scada_equipment">
+          <thead><tr><th>ID</th><th>Tên hiển thị</th><th>Nhóm nhãn bước</th><th>Thứ tự</th><th>Sửa lần cuối</th><th></th></tr></thead>
+          <tbody>${scadaEquipment.map(e => `<tr>
+            <td>${e.equipment_id}</td><td>${esc(e.name)}</td><td><code class="k">${esc(e.step_group)}</code></td><td>${e.sort_order}</td>
+            <td class="muted">${e.updated_by ? `${esc(e.updated_by)} · ${fmt(e.updated_at)}` : "—"}</td>
+            <td style="white-space:nowrap">
+              <button class="btn sm sec" data-eq-preview="${e.equipment_id}">Xem thử</button>
+              <button class="btn sm sec" data-se-edit="${e.equipment_id}">Sửa</button>
+              <button class="btn sm sec" data-se-del="${e.equipment_id}">Xoá</button>
+            </td></tr>`).join("") || '<tr><td colspan=6 class="muted">Chưa khai báo thiết bị nào.</td></tr>'}</tbody>
+        </table></div>
+
+        <h3 style="margin-top:18px">Nhãn bước quy trình</h3>
+        <div class="muted" style="margin-bottom:8px">Áp dụng theo "Nhóm nhãn bước" — nhiều thiết bị có thể dùng CHUNG 1 nhóm (VD dây nấu 2 dùng lại đúng số thứ tự bước của dây nấu 1).</div>
+        <div class="row" style="flex-wrap:wrap;align-items:flex-end">
+          <div class="field"><label>Nhóm</label><input id="sl_group" placeholder="VD: mt1" style="width:120px"/></div>
+          <div class="field"><label>Số thứ tự bước (NewStep)</label><input id="sl_step_no" type="number" style="width:140px"/></div>
+          <div class="field" style="flex:1;min-width:220px"><label>Nhãn hiển thị</label><input id="sl_label" placeholder="VD: MT1 Mash In Malt" style="width:100%"/></div>
+          <button class="btn" id="sl_add">+ Thêm/Sửa nhãn</button>
+        </div>
+        <input class="searchbox" data-tbl="t_scada_step_labels" placeholder="Tìm theo nhóm, nhãn..."/>
+        <div class="tablewrap" style="margin-top:10px"><table id="t_scada_step_labels">
+          <thead><tr><th>Nhóm</th><th>Bước</th><th>Nhãn</th><th></th></tr></thead>
+          <tbody>${scadaStepLabels.map(l => `<tr>
+            <td><code class="k">${esc(l.step_group)}</code></td><td>${l.step_no}</td><td>${esc(l.label)}</td>
+            <td style="white-space:nowrap">
+              <button class="btn sm sec" data-sl-preview="${esc(l.step_group)}|${l.step_no}">Xem thử</button>
+              <button class="btn sm sec" data-sl-edit="${esc(l.step_group)}|${l.step_no}">Sửa</button>
+              <button class="btn sm sec" data-sl-del="${esc(l.step_group)}|${l.step_no}">Xoá</button>
+            </td></tr>`).join("") || '<tr><td colspan=4 class="muted">Chưa khai báo nhãn nào.</td></tr>'}</tbody>
+        </table></div>
+
+        <h3 style="margin-top:18px">Máy chiết lon 30K — Realtime</h3>
+        <div class="muted" style="margin-bottom:8px">
+          Khác hệ nấu ở trên — máy chiết 30K chỉ có đúng 1 dòng dữ liệu tức thời (không có nhiều thiết bị/ID),
+          nên ánh xạ thẳng từng <b>trường chuẩn MES</b> (field_key, cố định trong code) tới <b>bảng/cột nguồn</b> thật
+          trong CSDL SCADA ngoài. Bấm "Xem thử" để xem dữ liệu thật MES sẽ lấy, xác nhận đúng cột trước khi lưu.
+        </div>
+        <div class="row" style="flex-wrap:wrap;align-items:flex-end">
+          <div class="field"><label>Trường (field_key)</label><input id="fm_key" placeholder="VD: machine_running" style="width:180px"/></div>
+          <div class="field"><label>Nhãn hiển thị</label><input id="fm_label" placeholder="VD: Trạng thái máy" style="width:180px"/></div>
+          <div class="field"><label>Bảng nguồn</label><input id="fm_table" placeholder="VD: 30K_Realtime" style="width:150px"/></div>
+          <div class="field"><label>Cột nguồn</label><input id="fm_column" placeholder="VD: MachineRunning" style="width:150px"/></div>
+          <button class="btn" id="fm_add">+ Thêm/Sửa trường</button>
+        </div>
+        <div class="tablewrap" style="margin-top:10px"><table id="t_scada_field_mapping">
+          <thead><tr><th>Trường chuẩn MES</th><th>Nhãn</th><th>Bảng nguồn</th><th>Cột nguồn</th><th>Sửa lần cuối</th><th></th></tr></thead>
+          <tbody>${scadaFieldMapping.map(f => `<tr>
+            <td><code class="k">${esc(f.field_key)}</code></td><td>${esc(f.label)}</td>
+            <td><code class="k">${esc(f.source_table)}</code></td><td><code class="k">${esc(f.source_column)}</code></td>
+            <td class="muted">${f.updated_by ? `${esc(f.updated_by)} · ${fmt(f.updated_at)}` : "—"}</td>
+            <td style="white-space:nowrap">
+              <button class="btn sm sec" data-fm-preview="${esc(f.source_table)}|${esc(f.source_column)}">Xem thử</button>
+              <button class="btn sm sec" data-fm-edit="${esc(f.field_key)}">Sửa</button>
+              <button class="btn sm sec" data-fm-del="${esc(f.field_key)}">Xoá</button>
+            </td></tr>`).join("") || '<tr><td colspan=6 class="muted">Chưa khai báo trường nào.</td></tr>'}</tbody>
+        </table></div>
+        ` : `<div class="muted">Đăng nhập vai trò <code class="k">admin</code> để khai báo ánh xạ.</div>`}
       </div>
     </div>
     <div id="intg-gateway" style="display:${itgTab === "gateway" ? "" : "none"}">
@@ -11946,6 +12393,7 @@ VIEWS.integration = async function () {
           <td>${badge(w.active ? "available" : "obsolete")}${w.active ? "active" : "off"}</td></tr>`).join("") || '<tr><td colspan=4 class="muted">Chưa có webhook.</td></tr>'}</tbody></table></div></div>
     </div>` : `<div class="panel muted">Đăng nhập vai trò <code class="k">admin</code> (góc phải) để quản trị API key & webhook.</div>`}</div>`;
   wireSearch(); wirePaginate("t_apikeys", 10); wirePaginate("t_webhooks", 10); wirePaginate("t_sqlconns", 10);
+  wirePaginate("t_scada_equipment", 20); wirePaginate("t_scada_step_labels", 20); wirePaginate("t_scada_field_mapping", 20);
   // sub-tab: Cổng API ↔ Import dữ liệu (Import Mapping Explorer) ↔ Kết nối CSDL
   document.querySelectorAll("[data-itg]").forEach(a => a.onclick = (e) => {
     e.preventDefault();
@@ -11955,6 +12403,8 @@ VIEWS.integration = async function () {
     $("intg-gateway").style.display = t === "gateway" ? "" : "none";
     $("intg-import").style.display = t === "import" ? "" : "none";
     $("intg-dbconn").style.display = t === "dbconn" ? "" : "none";
+    $("intg-scada").style.display = t === "scada" ? "" : "none";
+    $("intg-txng").style.display = t === "txng" ? "" : "none";
     if (t === "import" && window.ImportExplorer) window.ImportExplorer.open("intg-import");
   });
   if (itgTab === "import" && window.ImportExplorer) window.ImportExplorer.open("intg-import");
@@ -11973,7 +12423,8 @@ VIEWS.integration = async function () {
       const name = $("sc_name").value.trim(), host = $("sc_host").value.trim(), database_name = $("sc_db").value.trim(), username = $("sc_user").value.trim();
       if (!name || !host || !database_name || !username) throw new Error("Nhập đủ Tên/Host/Database/Username.");
       await POST("/integration/connections", { name, host, port: parseInt($("sc_port").value, 10) || 1433,
-        database_name, username, password: $("sc_pass").value || null, extra_params: $("sc_extra").value.trim() || null });
+        database_name, username, password: $("sc_pass").value || null, extra_params: $("sc_extra").value.trim() || null,
+        purpose: $("sc_purpose").value.trim() || null });
       toast("Đã thêm kết nối"); render("integration");
     });
     document.querySelectorAll("[data-sctest]").forEach(b => b.onclick = () => guard(async () => {
@@ -12016,6 +12467,7 @@ VIEWS.integration = async function () {
           <div class="field"><label>Username</label><input id="sce_user" value="${esc(c.username)}"/></div>
           <div class="field"><label>Password</label><input id="sce_pass" type="password" placeholder="(để trống nếu không đổi)"/></div>
           <div class="field" style="flex:1;min-width:220px"><label>Tham số khác</label><input id="sce_extra" value="${esc(c.extra_params || "")}" placeholder="Encrypt=yes&TrustServerCertificate=yes" style="width:100%"/></div>
+          <div class="field" style="flex:1;min-width:220px"><label>Dùng cho (purpose)</label><input id="sce_purpose" value="${esc(c.purpose || "")}" placeholder="VD: energy_hl, filling"/></div>
         </div>
         <button class="btn" id="sce_save" style="margin-top:12px">Lưu</button>`);
       $("sce_save").onclick = () => guard(async () => {
@@ -12023,11 +12475,130 @@ VIEWS.integration = async function () {
           name: $("sce_name").value.trim(), host: $("sce_host").value.trim(),
           port: parseInt($("sce_port").value, 10) || 1433, database_name: $("sce_db").value.trim(),
           username: $("sce_user").value.trim(), password: $("sce_pass").value || null,
-          extra_params: $("sce_extra").value.trim() || null,
+          extra_params: $("sce_extra").value.trim() || null, purpose: $("sce_purpose").value.trim() || null,
         });
         closeModal(); toast("Đã lưu kết nối"); render("integration");
       });
     });
+    $("se_add").onclick = () => guard(async () => {
+      const equipment_id = parseInt($("se_id").value, 10), name = $("se_name").value.trim(), step_group = $("se_group").value.trim();
+      if (!Number.isFinite(equipment_id) || !name || !step_group) throw new Error("Nhập đủ ID thiết bị/Tên hiển thị/Nhóm nhãn bước.");
+      await PUT("/integration/scada-mapping/equipment", { site: "dm", domain: "brewhouse", equipment_id, name, step_group,
+        sort_order: parseInt($("se_sort").value, 10) || 0 });
+      toast("Đã lưu thiết bị"); render("integration");
+    });
+    document.querySelectorAll("[data-se-edit]").forEach(b => b.onclick = () => {
+      const e = scadaEquipment.find(x => String(x.equipment_id) === b.dataset.seEdit);
+      if (!e) return;
+      $("se_id").value = e.equipment_id; $("se_name").value = e.name; $("se_group").value = e.step_group; $("se_sort").value = e.sort_order;
+      window.scrollTo({ top: $("se_id").getBoundingClientRect().top + window.scrollY - 100, behavior: "smooth" });
+    });
+    document.querySelectorAll("[data-se-del]").forEach(b => b.onclick = () => guard(async () => {
+      if (!confirm("Xoá thiết bị này khỏi ánh xạ SCADA? Không thể hoàn tác.")) return;
+      await DELETE(`/integration/scada-mapping/equipment/${b.dataset.seDel}?site=dm&domain=brewhouse`);
+      toast("Đã xoá thiết bị"); render("integration");
+    }));
+    $("sl_add").onclick = () => guard(async () => {
+      const step_group = $("sl_group").value.trim(), step_no = parseInt($("sl_step_no").value, 10), label = $("sl_label").value.trim();
+      if (!step_group || !Number.isFinite(step_no) || !label) throw new Error("Nhập đủ Nhóm/Số thứ tự bước/Nhãn hiển thị.");
+      await PUT("/integration/scada-mapping/step-labels", { site: "dm", domain: "brewhouse", step_group, step_no, label });
+      toast("Đã lưu nhãn bước"); render("integration");
+    });
+    document.querySelectorAll("[data-sl-edit]").forEach(b => b.onclick = () => {
+      const [group, stepNo] = b.dataset.slEdit.split("|");
+      const l = scadaStepLabels.find(x => x.step_group === group && String(x.step_no) === stepNo);
+      if (!l) return;
+      $("sl_group").value = l.step_group; $("sl_step_no").value = l.step_no; $("sl_label").value = l.label;
+      window.scrollTo({ top: $("sl_group").getBoundingClientRect().top + window.scrollY - 100, behavior: "smooth" });
+    });
+    document.querySelectorAll("[data-sl-del]").forEach(b => b.onclick = () => guard(async () => {
+      const [group, stepNo] = b.dataset.slDel.split("|");
+      if (!confirm("Xoá nhãn bước này? Không thể hoàn tác.")) return;
+      await DELETE(`/integration/scada-mapping/step-labels?site=dm&domain=brewhouse&step_group=${encodeURIComponent(group)}&step_no=${stepNo}`);
+      toast("Đã xoá nhãn bước"); render("integration");
+    }));
+    document.querySelectorAll("[data-eq-preview]").forEach(b => b.onclick = () => guard(async () => {
+      const equipmentId = parseInt(b.dataset.eqPreview, 10);
+      const conn = sqlConns.find(c => (c.purpose || "").split(",").map(p => p.trim()).includes("filling"));
+      if (!conn) throw new Error('Chưa có kết nối SQL nào gán "Dùng cho: Chiết (đóng gói)" (hệ nấu dùng chung kết nối này) — vào tab Kết nối CSDL để gán.');
+      modal(`<h3>Xem thử dữ liệu — Thiết bị ID ${equipmentId}</h3>
+        <div class="muted" style="margin-bottom:8px">Dòng dữ liệu thật hiện tại (ID=${equipmentId}) từ bảng <code class="k">Brewhouse_Realtime</code> qua kết nối <code class="k">${esc(conn.name)}</code> — chỉ đọc.</div>
+        <div id="eqp_result" class="muted">Đang tải...</div>`);
+      try {
+        const r = await GET(`/integration/connections/${conn.connection_id}/preview-table?table=Brewhouse_Realtime&limit=50`);
+        const row = r.sample_rows.find(x => Number(x.ID) === equipmentId);
+        if (!row) {
+          $("eqp_result").innerHTML = `<span style="color:var(--red)">✘ Không thấy dòng nào với ID=${equipmentId} trong bảng (hiện có ${r.sample_rows.length} dòng).</span>`;
+          return;
+        }
+        $("eqp_result").innerHTML = `<table><tbody>${Object.entries(row).map(([k, v]) =>
+          `<tr><td><code class="k">${esc(k)}</code></td><td>${esc(String(v ?? "—"))}</td></tr>`).join("")}</tbody></table>`;
+      } catch (e) {
+        $("eqp_result").innerHTML = `<span style="color:var(--red)">✘ ${esc(e.message)}</span>`;
+      }
+    }));
+    document.querySelectorAll("[data-sl-preview]").forEach(b => b.onclick = () => guard(async () => {
+      const [group, stepNoStr] = b.dataset.slPreview.split("|");
+      const stepNo = parseInt(stepNoStr, 10);
+      const matchingEquipment = scadaEquipment.filter(e => e.step_group === group);
+      if (!matchingEquipment.length) throw new Error(`Chưa có thiết bị nào thuộc nhóm "${group}" — không biết lấy dữ liệu từ ID nào.`);
+      const conn = sqlConns.find(c => (c.purpose || "").split(",").map(p => p.trim()).includes("filling"));
+      if (!conn) throw new Error('Chưa có kết nối SQL nào gán "Dùng cho: Chiết (đóng gói)" (hệ nấu dùng chung kết nối này) — vào tab Kết nối CSDL để gán.');
+      modal(`<h3>Xem thử dữ liệu — Nhóm ${esc(group)}, bước ${stepNo}</h3>
+        <div class="muted" style="margin-bottom:8px">NewStep hiện tại của từng thiết bị thuộc nhóm này (bảng <code class="k">Brewhouse_Realtime</code>, qua kết nối <code class="k">${esc(conn.name)}</code>) — so để biết thiết bị nào đang thật sự ở bước ${stepNo}.</div>
+        <div id="slp_result" class="muted">Đang tải...</div>`);
+      try {
+        const r = await GET(`/integration/connections/${conn.connection_id}/preview-table?table=Brewhouse_Realtime&limit=50`);
+        const rows = matchingEquipment.map(e => {
+          const row = r.sample_rows.find(x => Number(x.ID) === e.equipment_id);
+          return { name: e.name, id: e.equipment_id, newStep: row ? row.NewStep : null };
+        });
+        $("slp_result").innerHTML = `<table><thead><tr><th>Thiết bị</th><th>ID</th><th>NewStep hiện tại</th></tr></thead>
+          <tbody>${rows.map(x => `<tr${Number(x.newStep) === stepNo ? ' style="background:var(--panel2)"' : ''}>
+            <td>${esc(x.name)}</td><td>${x.id}</td><td>${x.newStep ?? "—"}${Number(x.newStep) === stepNo ? " ✓ đang ở bước này" : ""}</td>
+          </tr>`).join("")}</tbody></table>`;
+      } catch (e) {
+        $("slp_result").innerHTML = `<span style="color:var(--red)">✘ ${esc(e.message)}</span>`;
+      }
+    }));
+    $("fm_add").onclick = () => guard(async () => {
+      const field_key = $("fm_key").value.trim(), label = $("fm_label").value.trim(),
+            source_table = $("fm_table").value.trim(), source_column = $("fm_column").value.trim();
+      if (!field_key || !label || !source_table || !source_column) throw new Error("Nhập đủ Trường/Nhãn/Bảng nguồn/Cột nguồn.");
+      await PUT("/integration/scada-mapping/field-mapping", { site: "dm", domain: "filling_30k", field_key, label, source_table, source_column });
+      toast("Đã lưu ánh xạ trường"); render("integration");
+    });
+    document.querySelectorAll("[data-fm-edit]").forEach(b => b.onclick = () => {
+      const f = scadaFieldMapping.find(x => x.field_key === b.dataset.fmEdit);
+      if (!f) return;
+      $("fm_key").value = f.field_key; $("fm_label").value = f.label; $("fm_table").value = f.source_table; $("fm_column").value = f.source_column;
+      window.scrollTo({ top: $("fm_key").getBoundingClientRect().top + window.scrollY - 100, behavior: "smooth" });
+    });
+    document.querySelectorAll("[data-fm-del]").forEach(b => b.onclick = () => guard(async () => {
+      if (!confirm("Xoá ánh xạ trường này? Không thể hoàn tác.")) return;
+      await DELETE(`/integration/scada-mapping/field-mapping?site=dm&domain=filling_30k&field_key=${encodeURIComponent(b.dataset.fmDel)}`);
+      toast("Đã xoá ánh xạ trường"); render("integration");
+    }));
+    document.querySelectorAll("[data-fm-preview]").forEach(b => b.onclick = () => guard(async () => {
+      const [table, column] = b.dataset.fmPreview.split("|");
+      const conn = sqlConns.find(c => (c.purpose || "").split(",").map(p => p.trim()).includes("filling"));
+      if (!conn) throw new Error('Chưa có kết nối SQL nào gán "Dùng cho: Chiết (đóng gói)" — vào tab Kết nối CSDL để gán.');
+      modal(`<h3>Xem thử dữ liệu — ${esc(column)}</h3>
+        <div class="muted" style="margin-bottom:8px">Dữ liệu thật MES sẽ lấy cho cột này, từ bảng <code class="k">${esc(table)}</code> qua kết nối <code class="k">${esc(conn.name)}</code> — chỉ đọc, 3 dòng gần nhất.</div>
+        <div id="fmp_result" class="muted">Đang tải...</div>`);
+      try {
+        const r = await GET(`/integration/connections/${conn.connection_id}/preview-table?table=${encodeURIComponent(table)}&limit=3`);
+        if (!r.columns.some(c => c.name === column)) {
+          $("fmp_result").innerHTML = `<span style="color:var(--red)">✘ Bảng ${esc(table)} không có cột "${esc(column)}" — kiểm tra lại Cột nguồn đã khai.</span>`;
+          return;
+        }
+        $("fmp_result").innerHTML = `<table><thead><tr><th>${esc(column)}</th></tr></thead>
+          <tbody>${r.sample_rows.map(row => `<tr><td>${esc(String(row[column] ?? "—"))}</td></tr>`).join("") ||
+            '<tr><td class="muted">Không có dữ liệu.</td></tr>'}</tbody></table>`;
+      } catch (e) {
+        $("fmp_result").innerHTML = `<span style="color:var(--red)">✘ ${esc(e.message)}</span>`;
+      }
+    }));
     // Tự động thử lại kết nối SQL đang lỗi mỗi 15 giây (chỉ những connection last_test_ok===false,
     // không đụng tới connection OK hoặc chưa từng test) — khi WAN thông trở lại, badge tự chuyển
     // OK mà không cần bấm "Test kết nối" thủ công.
@@ -12050,6 +12621,37 @@ VIEWS.integration = async function () {
     });
     if (window.__scRetry) clearInterval(window.__scRetry);
     window.__scRetry = setInterval(scRetryTick, 15000);
+
+    $("tx_save").onclick = () => guard(async () => {
+      await PUT("/integration/txng/config", {
+        enabled: $("tx_enabled").checked,
+        client_id: $("tx_client_id").value.trim() || null,
+        client_secret: $("tx_client_secret").value || null,
+        sso_url: $("tx_sso_url").value.trim(),
+        api_base_url: $("tx_api_base_url").value.trim(),
+      });
+      toast("Đã lưu cấu hình Cổng TXNG Quốc gia"); render("integration");
+    });
+    $("tx_test").onclick = () => guard(async () => {
+      $("tx_test_result").textContent = "Đang kiểm tra kết nối...";
+      const r = await POST("/integration/txng/test-token");
+      $("tx_test_result").innerHTML = r.ok ? `<span style="color:var(--green)">✔ ${esc(r.message || "Lấy token thành công")}</span>` : `<span style="color:var(--red)">✘ ${esc(r.message || "Lỗi")}</span>`;
+    });
+    $("tx_send").onclick = () => guard(async () => {
+      let payload;
+      try { payload = JSON.parse($("tx_payload").value || "{}"); }
+      catch (e) { throw new Error("Payload JSON không hợp lệ."); }
+      $("tx_send_result").textContent = "Đang gửi...";
+      try {
+        const r = await POST(`/integration/txng/sync/${$("tx_svc").value}`, { entity_id: $("tx_entity_id").value.trim() || "test", payload });
+        toast("Đã gửi — xem Nhật ký gửi bên dưới");
+        render("integration");
+      } catch (e) {
+        // Không render() ở đây — thất bại sớm (VD chưa cấu hình) không tạo dòng log mới, render()
+        // sẽ vẽ lại panel và xoá mất thông báo lỗi này ngay lập tức (xem fix 2026-12-04).
+        $("tx_send_result").innerHTML = `<span style="color:var(--red)">✘ ${esc(e.message)}</span>`;
+      }
+    });
   }
 };
 
@@ -12225,7 +12827,11 @@ function fillingStatusGanttSvg(report) {
 }
 VIEWS.reports = async function () {
   const sec = SUB.reports || "material";
-  const sections = [{ key: "material", label: "Định mức NVL" }, { key: "filling", label: "Chiết (lon)" },
+  // filling_external.py dùng mã site riêng ("dm"/"hl") — xem energySite ở loadDashboardChiet.
+  const fpSite = (CURRENT_USER && CURRENT_USER.current_site === "hl") ? "hl" : "dm";
+  const fpUnit = fpSite === "hl" ? "keg" : "lon";
+  const fpTable = fpSite === "hl" ? "Donggoi" : "30K_Report";
+  const sections = [{ key: "material", label: "Định mức NVL" }, { key: "filling", label: `Chiết (${fpUnit})` },
     { key: "filter", label: "Hệ lọc" }, { key: "filter_utilization", label: "Hiệu suất hệ lọc" },
     { key: "pack_line", label: "Dây chuyền chiết" },
     { key: "brewhouse_steps", label: "Log hệ nấu" }, { key: "brewhouse_cycle", label: "Thời gian cả mẻ nấu" },
@@ -12274,8 +12880,8 @@ VIEWS.reports = async function () {
     const fDate = SUB.filling_date || toISODateLocal(fYesterday);
     const fMonth = SUB.filling_month || toISODateLocal(fYesterday).slice(0, 7);
     SUB.filling_mode = fMode; SUB.filling_date = fDate; SUB.filling_month = fMonth;
-    body = `<div class="panel"><h2>🥫 Sản lượng chiết lon — dữ liệu SCADA thật</h2>
-      <div class="muted" style="margin-bottom:8px">Nguồn: bảng 30K_Report qua kết nối CSDL gán "Dùng cho: Chiết (đóng gói)". Chọn 1 ngày để xem 3 ca của ngày đó, hoặc chọn cả tháng để xem theo từng ngày trong tháng. Nếu không có bản ghi đúng giờ ranh giới ca, hệ thống lấy bản ghi gần giờ đó nhất TRƯỚC mốc (không lấy bản ghi ở tương lai so với mốc) — dữ liệu nguồn càng thưa, breakdown theo ca càng chỉ mang tính tham khảo.</div>
+    body = `<div class="panel"><h2>🥫 Sản lượng chiết ${fpUnit} — dữ liệu SCADA thật</h2>
+      <div class="muted" style="margin-bottom:8px">Nguồn: bảng ${fpTable} qua kết nối CSDL gán "Dùng cho: Chiết (đóng gói) — ${esc(currentSiteLabel())}". Chọn 1 ngày để xem 3 ca của ngày đó, hoặc chọn cả tháng để xem theo từng ngày trong tháng. Nếu không có bản ghi đúng giờ ranh giới ca, hệ thống lấy bản ghi gần giờ đó nhất TRƯỚC mốc (không lấy bản ghi ở tương lai so với mốc) — dữ liệu nguồn càng thưa, breakdown theo ca càng chỉ mang tính tham khảo.</div>
       <div class="row">
         <div class="field"><label>Xem theo</label><select id="fp_mode">
           <option value="day" ${fMode === "day" ? "selected" : ""}>Ngày cụ thể</option>
@@ -12411,6 +13017,12 @@ VIEWS.reports = async function () {
     // BC "Dây chuyền chiết" — Gantt/timeline giờ chiết/không chiết theo TỪNG dây chuyền đóng
     // gói, căn cứ đúng giờ bắt đầu/kết thúc từng CA đã xác nhận xong (mirror cách BC hệ lọc
     // nhận "Kỳ"/"Từ ngày - đến ngày" — yêu cầu người dùng 2026-10-21).
+    // "Trạng thái máy chiết 30K" CHỈ cho Đông Mai — gắn cứng vào đúng 3 tín hiệu SCADA của 1
+    // máy cụ thể (MachineRunning/Clean_Flushing/RinsReturnGasChannel, bảng 30K_Realtime). Đã rà
+    // database Hạ Long (WINCCSQL): không có bảng/tín hiệu tương đương (chỉ có KHS_LineErr —
+    // ĐẾM LỖI theo đầu chiết, không phải trạng thái chạy/dừng) — xác nhận người dùng 2026-12-12:
+    // ẩn hẳn mục này khi đang ở Hạ Long, không suy diễn trạng thái từ dữ liệu không đúng nghĩa.
+    const plSite = (CURRENT_USER && CURRENT_USER.current_site === "hl") ? "hl" : "dm";
     const plPeriodMode = SUB.reports_pl_days === "custom" ? "custom" : "days";
     const plDays = plPeriodMode === "days" ? (SUB.reports_pl_days || 3650) : 3650;
     const plToday = new Date(); const plFrom30 = new Date(); plFrom30.setDate(plToday.getDate() - 30);
@@ -12427,7 +13039,9 @@ VIEWS.reports = async function () {
     const fsDateFrom = SUB.reports_fs_date_from || toISODateLocal(fsFrom30);
     const fsDateTo = SUB.reports_fs_date_to || toISODateLocal(fsToday);
     const fsQs = fsPeriodMode === "custom" ? `date_from=${fsDateFrom}&date_to=${fsDateTo}` : `days=${fsDays}`;
-    const fsRep = await GET(`/reports/filling-status-log?${fsQs}`).catch(() => ({ segments: [], running_hours: 0, cip_hours: 0, stopped_hours: 0 }));
+    const fsRep = plSite === "dm"
+      ? await GET(`/reports/filling-status-log?${fsQs}`).catch(() => ({ segments: [], running_hours: 0, cip_hours: 0, stopped_hours: 0 }))
+      : null;
     body = `<div class="panel"><h2>BC dây chuyền chiết <span class="muted">(${plLines.length} dây chuyền)</span></h2>
       <div class="muted" style="margin-bottom:8px">Mỗi thanh trên biểu đồ = 1 ca chiết ĐÃ xác nhận xong (đủ SL + giờ bắt đầu/kết thúc) — khoảng trống giữa các thanh là thời gian KHÔNG chiết. "Số lần chiết" tính theo SỐ LÔ CHIẾT của dây chuyền đó trong kỳ (không theo số ca).</div>
       <div class="row">
@@ -12450,7 +13064,7 @@ VIEWS.reports = async function () {
       </table></div>
       <div id="rpl_gantt" style="margin-top:14px">${packLineGanttSvg(plRep)}</div>
     </div>
-    <div class="panel"><h2>Trạng thái máy chiết 30K theo thời gian</h2>
+    ${plSite === "dm" ? `<div class="panel"><h2>Trạng thái máy chiết 30K theo thời gian</h2>
       <div class="muted" style="margin-bottom:8px">Tự động ghi theo tín hiệu SCADA thật (MachineRunning/Clean_Flushing/RinsReturnGasChannel) —
         <b>đang chiết</b> (xanh) khi máy chạy và không tráng nước nóng/đuổi CO2, <b>đang CIP máy</b> (cam) khi đang tráng nước
         nóng hoặc đuổi CO2 (kể cả khi máy chính không chạy), <b>máy dừng</b> (xám) khi cả 3 tín hiệu trên đều tắt — luôn có đúng 1 trạng thái
@@ -12477,7 +13091,7 @@ VIEWS.reports = async function () {
         <span><span style="display:inline-block;width:10px;height:10px;background:#7f8c8d;border-radius:2px;margin-right:4px"></span>Máy dừng</span>
       </div>
       <div id="rfs_gantt">${fillingStatusGanttSvg(fsRep)}</div>
-    </div>`;
+    </div>` : ""}`;
   } else if (sec === "brewhouse_steps") {
     // BC log hệ nấu — ghi TỰ ĐỘNG khi chuyển bước hoặc về Idle (services/brewhouse_log.py), lọc
     // theo đúng oder/batch/year để xem 1 mẻ chạy qua từng nồi hết bao lâu + giá trị lúc chuyển
@@ -12751,7 +13365,8 @@ VIEWS.reports = async function () {
     body = `<div class="panel"><h2>BC sản lượng chiết theo tháng</h2>
       <div class="muted" style="margin-bottom:8px">${pcBySku
         ? "Nhóm theo từng SKU (sản phẩm đóng gói). 1 lô lọc có thể tách ra nhiều SKU — V cấp chiết được phân bổ theo tỷ trọng sản lượng, nên hiệu suất thu hồi % theo SKU là ƯỚC TÍNH."
-        : "Nhóm theo Loại sản phẩm (Bia chai/lon/hơi/tươi)."} Chỉ tính lô lọc ĐÃ CHIẾT HẾT trong tháng — lô còn dở sẽ hiện vào tháng khi nó chiết xong.</div>
+        : "Nhóm theo Loại sản phẩm (Bia chai/lon/hơi/tươi)."} Chỉ tính lô lọc ĐÃ CHIẾT HẾT trong tháng — lô còn dở sẽ hiện vào tháng khi nó chiết xong.
+        Lưu ý "Số lô lọc": 1 lô lọc tách ra nhiều ${pcBySku ? "SKU" : "Loại sản phẩm"} khác nhau sẽ được đếm Ở MỖI dòng nó xuất hiện — cộng cột này lại có thể LỚN HƠN số lô lọc thực tế trong tháng (rà soát cuongpx 2026-12-09, đối chiếu dữ liệu thật tháng 10/2026: 232 lô lọc thực tế nhưng cộng cột này ra 256).</div>
       <div class="row">
         <div class="field"><label>Năm</label><input id="rpc_year" type="number" value="${pcYear}" style="width:90px"/></div>
         <div class="field"><label>Tháng</label><input id="rpc_month" type="number" min="1" max="12" value="${pcMonth}" style="width:70px"/></div>
@@ -13091,18 +13706,22 @@ VIEWS.reports = async function () {
         render("reports");
       };
     }
-    $("rfs_days").value = String(SUB.reports_fs_days || 30);
-    $("rfs_days").onchange = () => {
-      const v = $("rfs_days").value;
-      SUB.reports_fs_days = v === "custom" ? "custom" : parseInt(v, 10);
-      render("reports");
-    };
-    if ($("rfs_apply")) {
-      $("rfs_apply").onclick = () => {
-        SUB.reports_fs_date_from = $("rfs_from").value;
-        SUB.reports_fs_date_to = $("rfs_to").value;
+    // #rfs_days không tồn tại ở Hạ Long — panel "Trạng thái máy chiết 30K" chỉ render cho
+    // Đông Mai (xem plSite ở else if (sec === "pack_line") phía trên).
+    if ($("rfs_days")) {
+      $("rfs_days").value = String(SUB.reports_fs_days || 30);
+      $("rfs_days").onchange = () => {
+        const v = $("rfs_days").value;
+        SUB.reports_fs_days = v === "custom" ? "custom" : parseInt(v, 10);
         render("reports");
       };
+      if ($("rfs_apply")) {
+        $("rfs_apply").onclick = () => {
+          SUB.reports_fs_date_from = $("rfs_from").value;
+          SUB.reports_fs_date_to = $("rfs_to").value;
+          render("reports");
+        };
+      }
     }
   }
   if (sec === "brewhouse_steps") {
@@ -13355,10 +13974,13 @@ VIEWS.reports = async function () {
   }
 };
 
-// Tải dữ liệu sản lượng chiết lon (CSDL SCADA ngoài) SAU khi khung màn hình đã hiện —
-// tự thoát nếu người dùng đã chuyển sang tab khác trước khi tải xong.
+// Tải dữ liệu sản lượng chiết lon/keg (CSDL SCADA ngoài, khác bảng/đơn vị theo nhà máy —
+// xem filling_external.py::SITE_PURPOSE) SAU khi khung màn hình đã hiện — tự thoát nếu người
+// dùng đã chuyển sang tab khác trước khi tải xong.
 async function loadFillingData() {
   const stillHere = () => $("view-reports").classList.contains("active") && $("fp_data");
+  const fpSite = (CURRENT_USER && CURRENT_USER.current_site === "hl") ? "hl" : "dm";
+  const fpUnit = fpSite === "hl" ? "keg" : "lon";
   try {
     let dateFrom, dateTo;
     if (SUB.filling_mode === "month") {
@@ -13371,7 +13993,7 @@ async function loadFillingData() {
       dateFrom = toDTLocal(start); dateTo = toDTLocal(end);
     }
 
-    const rpt = await GET(`/reports/filling-report?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}`);
+    const rpt = await GET(`/reports/filling-report?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}&site=${fpSite}`);
     if (!stillHere()) return;
     const caColors = ["#3498db", "#f5a623", "#9b59b6"];
     const dayLabels = rpt.by_day.map(d => d.date.slice(5));
@@ -13387,20 +14009,20 @@ async function loadFillingData() {
       ${rpt.has_gap ? '<div style="color:var(--orange,#f5a623);margin-bottom:8px">⚠ Có khoảng trống dữ liệu lớn trong CSDL nguồn ở 1+ ca — các ca đó hiện "—" thay vì số bịa, tổng có thể chưa đầy đủ.</div>' : ""}
       <div class="row" style="gap:10px;flex-wrap:wrap">
         <div class="panel" style="flex:1;min-width:180px">
-          <div class="muted" style="font-size:12px">TỔNG SỐ LON</div>
-          <div style="font-size:26px;font-weight:700;color:var(--green)">${rpt.total_cans.toLocaleString("vi-VN")} <span style="font-size:14px;font-weight:400">lon</span></div>
+          <div class="muted" style="font-size:12px">TỔNG SỐ ${fpUnit.toUpperCase()}</div>
+          <div style="font-size:26px;font-weight:700;color:var(--green)">${rpt.total_cans.toLocaleString("vi-VN")} <span style="font-size:14px;font-weight:400">${esc(fpUnit)}</span></div>
         </div>
         ${rpt.by_ca.map((c, i) => `<div class="panel" style="flex:1;min-width:160px">
           <div class="muted" style="font-size:12px">${esc(c.label.toUpperCase())}${c.data_gap ? ' ⚠' : ""}</div>
-          <div style="font-size:22px;font-weight:700;color:${caColors[i]}">${c.value.toLocaleString("vi-VN")} <span style="font-size:13px;font-weight:400">lon</span></div>
+          <div style="font-size:22px;font-weight:700;color:${caColors[i]}">${c.value.toLocaleString("vi-VN")} <span style="font-size:13px;font-weight:400">${esc(fpUnit)}</span></div>
         </div>`).join("")}
       </div>
       <div class="split">
         <div class="panel"><h2>Tỉ lệ theo ca</h2>${pieItems.some(p => p.value > 0) ? CH.pie(pieItems) : '<div class="muted">Không có dữ liệu.</div>'}</div>
-        <div class="panel"><h2>Theo ngày — từng ca</h2>${dayLabels.length ? CH.groupedN(dayLabels, barSeries) : '<div class="muted">Không có dữ liệu.</div>'}</div>
+        <div class="panel"><h2>Theo ngày — từng ca</h2>${dayLabels.length ? CH.groupedN(dayLabels, barSeries, { unit: fpUnit, fullNumbers: fpUnit === "keg" }) : '<div class="muted">Không có dữ liệu.</div>'}</div>
       </div>
       <div class="panel"><h2>Chi tiết theo ca</h2>
-        <div class="tablewrap"><table id="t_fillingca"><thead><tr><th>Ngày</th><th>Ca</th><th>Bắt đầu</th><th>Kết thúc</th><th>Số lon</th></tr></thead>
+        <div class="tablewrap"><table id="t_fillingca"><thead><tr><th>Ngày</th><th>Ca</th><th>Bắt đầu</th><th>Kết thúc</th><th>Số ${esc(fpUnit)}</th></tr></thead>
         <tbody>${rpt.shifts.map(s => `<tr><td>${fmt(s.date)}</td><td>Ca ${s.ca}</td>
           <td class="muted">${new Date(s.start).toLocaleString("vi-VN")}</td><td class="muted">${new Date(s.end).toLocaleString("vi-VN")}</td>
           <td${s.data_gap ? ' class="muted" title="Thiếu dữ liệu — khoảng trống lớn trong CSDL nguồn"' : ""}>${s.cans != null ? s.cans.toLocaleString("vi-VN") : "— ⚠"}</td></tr>`).join("") ||
@@ -13414,7 +14036,6 @@ async function loadFillingData() {
   }
 }
 
-// Tải dữ liệu sản lượng chiết keg (CSDL SCADA ngoài) SAU khi khung màn hình đã hiện —
 // ================= QUẢN TRỊ TÀI KHOẢN (admin) =================
 const ROLE_DESC = { operator: "Vận hành (ghi nhận)", supervisor: "Trưởng ca/Quản đốc",
   qa: "QA/KCS (release)", engineer: "Kỹ sư (recipe)", admin: "Quản trị" };
@@ -13550,7 +14171,7 @@ VIEWS.master = async function () {
     GET("/unit-types").catch(() => []), GET("/material-alt-groups").catch(() => []),
     GET("/factory-locations").catch(() => []),
     GET("/warehouse/locations").catch(() => []),
-    GET("/auth/scope-catalog").catch(() => ({ areas: [] })),
+    GET("/auth/scope-catalog").catch(() => ({ areas: [], sites: [] })),
     GET("/process-params/parameters?active_only=false").catch(() => []),
     GET("/process-params/groups").catch(() => []),
     GET("/process-params/phases").catch(() => []),
@@ -13567,6 +14188,11 @@ VIEWS.master = async function () {
     (Array.isArray(CURRENT_USER.permissions) && CURRENT_USER.permissions.includes("master.manage")));
   const noPerm = canManage ? "" :
     `<div class="muted" style="margin-bottom:8px">Bạn chỉ có quyền xem danh mục (cần quyền <code class="k">master.manage</code> để tạo/sửa).</div>`;
+  // Đa nhà máy — đồng bộ Danh mục Nguyên vật liệu sang nhà máy khác: CHỈ admin (khoá role,
+  // không qua permission — quyết định người dùng 2026-12-12, xem routers/master.py), và chỉ
+  // hiện khi hệ thống thật sự có ≥2 nhà máy đăng ký. Chỉ áp dụng cho Material hôm nay.
+  const otherSites = (scopeCatalog.sites || []).filter(s => s.key !== (CURRENT_USER.current_site || "default"));
+  const canSyncSites = CURRENT_USER && CURRENT_USER.role === "admin" && otherSites.length > 0;
   const activeGroups = materialGroups.filter(g => g.active);
   const fpCats = FP_CATEGORIES;
   const mgroup = MASTER_GROUPS.find(g => g.key === MASTER_GROUP) || MASTER_GROUPS[0];
@@ -13649,9 +14275,11 @@ VIEWS.master = async function () {
           <div>${materialUsageStagesCheckboxes("mt_use", [])}</div></div>
         <button class="btn" id="mt_add" style="margin-top:10px">+ Tạo vật tư</button>` : ""}
         <input class="searchbox" data-tbl="t_materials" placeholder="Tìm mã/tên vật tư, nơi dùng..." style="margin-top:10px"/>
+        ${canSyncSites ? `<button class="btn sec" id="mt_sync_btn" style="margin-top:10px;margin-left:8px">🔄 Đồng bộ sang nhà máy khác</button>` : ""}
         <div class="tablewrap" style="margin-top:6px"><table id="t_materials">
-          <thead><tr><th>Mã</th><th>Tên</th><th>ĐVT</th><th>Nhóm</th><th>Nơi dùng</th><th>Tồn tối thiểu</th>${canManage ? "<th></th>" : ""}</tr></thead>
+          <thead><tr>${canSyncSites ? '<th><input type="checkbox" id="mt_sync_all" title="Chọn tất cả"/></th>' : ""}<th>Mã</th><th>Tên</th><th>ĐVT</th><th>Nhóm</th><th>Nơi dùng</th><th>Tồn tối thiểu</th>${canManage ? "<th></th>" : ""}</tr></thead>
           <tbody>${materials.map(m => { const grp = materialGroups.find(g => g.code === m.category); return `<tr>
+            ${canSyncSites ? `<td><input type="checkbox" class="mt_sync_item" value="${esc(m.material_id)}"/></td>` : ""}
             <td><code class="k">${esc(m.code)}</code></td><td>${esc(m.name)}</td><td>${esc(m.uom)}</td>
             <td>${grp ? esc(grp.name) : esc(m.category || "—")}</td>
             <td class="muted">${materialUsageStagesLabel(m.usage_stages) || "—"}</td>
@@ -14138,6 +14766,12 @@ VIEWS.master = async function () {
       <div class="row">
         <div class="field"><label>Sản lượng chuẩn 100% hiệu suất mẻ lọc (lít)</label><input id="ops_filter_target_l" type="number" min="1" step="any" value="${opsSettings.filter_batch_target_l ?? 200000}" style="width:150px" ${canManage ? "" : "disabled"}/></div>
       </div>
+      <div class="muted" style="margin:10px 0 6px">Tên dây chuyền chiết + tên trạm điện — hiện ở ô "Realtime" trên Tổng quan. MỖI NHÀ MÁY tự
+        đặt tên riêng cho đúng thiết bị thật của mình (không dùng chung, không ảnh hưởng nhà máy khác).</div>
+      <div class="row">
+        <div class="field"><label>Tên dây chuyền chiết</label><input id="ops_filling_line_label" value="${esc(opsSettings.filling_line_label || "")}" placeholder="VD: Dây chuyền 30.000 lon/giờ" style="width:280px" ${canManage ? "" : "disabled"}/></div>
+        <div class="field"><label>Tên trạm điện</label><input id="ops_energy_station_label" value="${esc(opsSettings.energy_station_label || "")}" placeholder="VD: Trạm 1250KVA + Trạm 560KVA" style="width:280px" ${canManage ? "" : "disabled"}/></div>
+      </div>
       ${canManage ? `<button class="btn" id="ops_save" style="margin-top:10px">Lưu tất cả cài đặt vận hành</button>` : ""}
       ${opsSettings.updated_by ? `<div class="muted" style="font-size:12px;margin-top:6px">Cập nhật lần cuối: ${esc(opsSettings.updated_by)} · ${fmt(opsSettings.updated_at)}</div>` : ""}
     </div>
@@ -14212,6 +14846,8 @@ VIEWS.master = async function () {
         max_brewing_minutes: (Math.max(0, parseInt($("ops_brewhr_h").value, 10) || 0) * 60) +
           Math.max(0, Math.min(59, parseInt($("ops_brewhr_m").value, 10) || 0)),
         filter_batch_target_l: parseFloat($("ops_filter_target_l").value) || 200000,
+        filling_line_label: $("ops_filling_line_label").value.trim() || null,
+        energy_station_label: $("ops_energy_station_label").value.trim() || null,
       });
       toast("Đã lưu cài đặt vận hành"); render("master");
     });
@@ -14511,6 +15147,25 @@ VIEWS.master = async function () {
         usage_stages: readMaterialUsageStages("mt_use") });
       toast("Đã tạo vật tư"); render("master");
     });
+    if ($("mt_sync_all")) $("mt_sync_all").onchange = (e) => {
+      document.querySelectorAll(".mt_sync_item").forEach(c => c.checked = e.target.checked);
+    };
+    if ($("mt_sync_btn")) $("mt_sync_btn").onclick = () => {
+      const ids = [...document.querySelectorAll(".mt_sync_item:checked")].map(c => c.value);
+      if (!ids.length) { toast("Chưa chọn vật tư nào để đồng bộ", "err"); return; }
+      modal(`<h3>Đồng bộ ${ids.length} vật tư sang nhà máy khác</h3>
+        <div class="muted" style="margin-bottom:8px">Vật tư CHƯA CÓ ở nhà máy đích sẽ được tạo mới; đã có sẵn (khớp theo mã) sẽ bị BỎ QUA, không ghi đè. Không thể hoàn tác.</div>
+        <div style="display:flex;flex-direction:column;gap:6px">${otherSites.map(s =>
+          `<label style="display:flex;align-items:center;gap:6px"><input type="checkbox" class="mt_sync_target" value="${esc(s.key)}"/> ${esc(s.label)}</label>`).join("")}</div>
+        <button class="btn" id="mt_sync_go" style="margin-top:12px">Đồng bộ</button>`);
+      $("mt_sync_go").onclick = () => guard(async () => {
+        const targets = [...document.querySelectorAll(".mt_sync_target:checked")].map(c => c.value);
+        if (!targets.length) { toast("Chưa chọn nhà máy đích", "err"); return; }
+        const res = await POST("/materials/sync-sites", { material_ids: ids, target_sites: targets });
+        const summary = res.results.map(r => `${r.site_label}: tạo mới ${r.created.length}, bỏ qua (đã có) ${r.skipped.length}`).join(" · ");
+        closeModal(); toast(`Đã đồng bộ — ${summary}`); render("master");
+      });
+    };
     if ($("ln_line_add")) $("ln_line_add").onclick = () => guard(async () => {
       await POST("/lines", { code: $("ln_line_code").value.trim(), name: $("ln_line_name").value.trim(),
         kind: $("ln_line_kind").value, area: $("ln_line_area").value.trim() || null,
@@ -15189,7 +15844,7 @@ VIEWS.users = async function () {
   }
   const [users, pcat, scat, rtpls] = await Promise.all([
     GET("/auth/users"), GET("/auth/permissions"),
-    GET("/auth/scope-catalog").catch(() => ({ areas: [], lines: [], qc_params: [], warehouse_locations: [], wms_warehouses: [] })),
+    GET("/auth/scope-catalog").catch(() => ({ areas: [], lines: [], qc_params: [], warehouse_locations: [], wms_warehouses: [], sites: [] })),
     GET("/auth/role-templates").catch(() => [])]);
   const roleOpts = Object.keys(ROLE_DESC).map(r => `<option value="${r}">${r} — ${ROLE_DESC[r]}</option>`).join("");
   const permBoxesHtml = (cls, checkedSet) => `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px 18px">${pcat.catalog.map(p =>
@@ -15206,6 +15861,15 @@ VIEWS.users = async function () {
   const readScopeFields = (prefix) => ({
     scope_lines: readScopePicker(`${prefix}_lines`), scope_areas: readScopePicker(`${prefix}_areas`),
     scope_qc: readScopePicker(`${prefix}_qc`), scope_warehouse: readScopePicker(`${prefix}_wh`) });
+  // Đa nhà máy — chỉ hiện khi hệ thống THẬT SỰ có ≥2 nhà máy đăng ký (xem site_registry.py::
+  // MES_SITES); 1 nhà máy duy nhất (hành vi mặc định hôm nay) thì ẩn hẳn, khỏi rối giao diện
+  // với 1 ô tích vô nghĩa — yêu cầu người dùng 2026-12-12: "trong phần tạo tài khoản sẽ thấy".
+  const sitesFieldHtml = (prefix, current) => (scat.sites || []).length < 2 ? "" : `
+    <h3>Nhà máy được vào</h3>
+    <div class="muted" style="margin-bottom:6px">Tích "Tất cả" = được chọn mọi nhà máy khi đăng nhập, hoặc tích riêng để chỉ cho vào (các) nhà máy cụ thể.</div>
+    <div class="field" style="color:var(--text)">${scopePickerHtml(`${prefix}_sites`, scat.sites, current ? current.allowed_sites : "*")}</div>`;
+  const wireSitesField = (prefix) => (scat.sites || []).length >= 2 && wireScopePicker(`${prefix}_sites`);
+  const readSitesField = (prefix) => (scat.sites || []).length < 2 ? {} : { allowed_sites: readScopePicker(`${prefix}_sites`) };
   $("view-users").innerHTML = `
     <div class="panel"><h2>Tạo tài khoản</h2>
       <div class="field"><label>Áp dụng mẫu chức danh (tuỳ chọn)</label>
@@ -15224,17 +15888,19 @@ VIEWS.users = async function () {
       <div class="muted" style="margin:4px 0">Menu hợp lệ: ${ALL_VIEWS.join(", ")}</div>
       <h3>Phạm vi dữ liệu (data-scoping)</h3>
       ${scopeFieldsHtml("nu", null)}
+      ${sitesFieldHtml("nu", null)}
       <h3>Quyền thao tác (ma trận quyền)</h3>
       <div style="background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:220px;overflow-y:auto">${permBoxesHtml("nu_perm", new Set())}</div>
       <button class="btn" id="nu_add" style="margin-top:12px">Tạo tài khoản</button>
     </div>
     <div class="panel"><h2>Danh sách tài khoản <span class="muted">(${users.length})</span></h2>
       <input class="searchbox" data-tbl="t_users" placeholder="Tìm theo đăng nhập, họ tên, vai trò..."/>
-      <div class="tablewrap"><table id="t_users"><thead><tr><th>Đăng nhập</th><th>Họ tên</th><th>Vai trò</th><th>Quyền thao tác</th><th>Phạm vi (line)</th><th>Đăng nhập gần nhất</th><th>Trạng thái</th><th></th></tr></thead>
+      <div class="tablewrap"><table id="t_users"><thead><tr><th>Đăng nhập</th><th>Họ tên</th><th>Vai trò</th><th>Quyền thao tác</th><th>Phạm vi (line)</th>${(scat.sites || []).length >= 2 ? "<th>Nhà máy</th>" : ""}<th>Đăng nhập gần nhất</th><th>Trạng thái</th><th></th></tr></thead>
       <tbody>${users.map(u => `<tr><td><code class="k">${esc(u.username)}</code></td><td>${esc(u.full_name)}<div class="muted" style="font-size:11px">${esc(u.job_title)}</div></td>
         <td>${badge(u.role === "admin" ? "critical" : "available")}${esc(u.role)}</td>
         <td style="font-size:12px">${u.permissions === "*" ? '<span class="badge critical">toàn quyền</span>' : (u.permissions ? u.permissions.split(",").map(p => `<span class="badge planned" style="margin:1px">${esc(p)}</span>`).join(" ") : '<span class="muted">chỉ xem</span>')}</td>
         <td style="font-size:12px">${scopeBadge(u.scope_lines)}</td>
+        ${(scat.sites || []).length >= 2 ? `<td style="font-size:12px">${siteBadge(u.allowed_sites, scat.sites)}</td>` : ""}
         <td class="muted">${fmt(u.last_login_at)}</td>
         <td>${badge(u.active ? "available" : "obsolete")}${u.active ? "hoạt động" : "khoá"}</td>
         <td style="white-space:nowrap"><button class="btn sm sec" data-editperm="${esc(u.username)}">Sửa quyền</button>
@@ -15264,7 +15930,7 @@ VIEWS.users = async function () {
       <button class="btn" id="rt_add" style="margin-top:12px">Thêm mẫu chức danh</button>
     </div>`;
   wireSearch(); wirePaginate("t_users", 10); wirePaginate("t_rtpl", 10);
-  wireScopeFields("nu"); wireScopeFields("rt");
+  wireScopeFields("nu"); wireScopeFields("rt"); wireSitesField("nu");
   $("nu_tpl").onchange = () => {
     const t = rtpls.find(x => x.role_template_id === $("nu_tpl").value);
     if (!t) return;
@@ -15281,7 +15947,8 @@ VIEWS.users = async function () {
     const perms = [...document.querySelectorAll(".nu_perm:checked")].map(c => c.value).join(",");
     await POST("/auth/users", { username: $("nu_user").value, password: $("nu_pass").value,
       full_name: $("nu_name").value, job_title: $("nu_title").value, role: $("nu_role").value,
-      allowed_views: $("nu_views").value, permissions: perms, ...readScopeFields("nu") });
+      allowed_views: $("nu_views").value, permissions: perms,
+      ...readScopeFields("nu"), ...readSitesField("nu") });
     toast("Đã tạo tài khoản"); render("users");
   });
   document.querySelectorAll("[data-toggle]").forEach(b => b.onclick = () => guard(async () => {
@@ -15292,10 +15959,11 @@ VIEWS.users = async function () {
     modal(`<h3>Phạm vi dữ liệu: ${esc(u.username)}</h3>
       <div class="muted" style="margin-bottom:8px">Tích "Toàn bộ" = không giới hạn (toàn nhà máy), hoặc tích chọn cụ thể để giới hạn phạm vi.</div>
       ${scopeFieldsHtml("sc", u)}
+      ${sitesFieldHtml("sc", u)}
       <button class="btn" id="sc_save" style="margin-top:12px">Lưu phạm vi</button>`);
-    wireScopeFields("sc");
+    wireScopeFields("sc"); wireSitesField("sc");
     $("sc_save").onclick = () => guard(async () => {
-      await PUT(`/auth/users/${u.username}/scope`, readScopeFields("sc"));
+      await PUT(`/auth/users/${u.username}/scope`, { ...readScopeFields("sc"), ...readSitesField("sc") });
       closeModal(); toast("Đã cập nhật phạm vi"); render("users");
     });
   });
@@ -15505,8 +16173,105 @@ function enterApp() {
   $("app").style.display = "";
   applyMenu();
   initPendingTasks();
+  renderSiteSwitcher();
+  // Nhiều nhà máy được vào nhưng phiên CHƯA chọn nhà máy nào (xem routers/auth.py::
+  // _auto_select_site_if_single) — bắt buộc chọn trước khi dùng, chưa cho vào thẳng app.
+  if (CURRENT_USER && Array.isArray(CURRENT_USER.sites) && CURRENT_USER.sites.length > 1 && !CURRENT_USER.current_site) {
+    openSitePicker(true);
+    return;
+  }
   // Buộc đổi mật khẩu lần đầu (mật khẩu mặc định) — modal chặn, không bỏ qua được.
   if (CURRENT_USER && CURRENT_USER.must_change_password) forcePasswordChange();
+}
+
+// Hiện tên nhà máy đang chọn ở sidebar (#nav_site_sub) + cho đổi nhà máy ngay trong phiên,
+// KHÔNG cần đăng xuất lại (đa nhà máy — xác nhận người dùng 2026-12-12). Chỉ tài khoản được
+// vào từ 2 nhà máy trở lên mới bấm đổi được — 1 nhà máy (hệ thống chưa khai MES_SITES, hoặc
+// tài khoản chỉ được phân 1 nơi) thì hiện tên tĩnh y hệt trước đây, không có gì đổi.
+// Tên nhà máy đang chọn (vd "Nhà Máy Đông Mai") — dùng ở bất kỳ đâu cần hiện đúng tên nhà máy
+// hiện tại (vd chú thích "Realtime" ở dashboard Tổng quan, xem loadDashboardChiet) thay vì
+// hardcode "NM Đông Mai" (yêu cầu người dùng 2026-12-13: tên dây chuyền/nhà máy phải theo
+// đúng nhà máy đang đứng). "" nếu chưa xác định được (chưa đăng nhập/chưa chọn nhà máy).
+function currentSiteLabel() {
+  const sites = Array.isArray(CURRENT_USER && CURRENT_USER.sites) ? CURRENT_USER.sites : [];
+  const current = sites.find((s) => s.code === (CURRENT_USER && CURRENT_USER.current_site));
+  return current ? current.label : "";
+}
+
+function renderSiteSwitcher() {
+  const navSub = $("nav_site_sub");
+  if (!navSub || !CURRENT_USER) return;
+  const sites = Array.isArray(CURRENT_USER.sites) ? CURRENT_USER.sites : [];
+  const current = sites.find((s) => s.code === CURRENT_USER.current_site);
+  // Đang ở trang "🌐 Tổng hợp" — hiện rõ đang xem CẢ nhiều nhà máy, không hiện tên 1 nhà máy cụ
+  // thể (dù current_site thực ra vẫn giữ nguyên giá trị cũ) — tránh gây hiểu lầm tưởng app chỉ
+  // đang xem đúng 1 nhà máy (yêu cầu người dùng 2026-12-13: "chỗ chọn thì phải hiển thị là
+  // Tổng hợp các nhà máy").
+  const label = DASHBOARD_TAB === "combined" ? "🌐 Tổng hợp các nhà máy" : (current ? current.label : navSub.textContent);
+  if (sites.length > 1) {
+    navSub.innerHTML = `${label} <span class="nav-site-caret">▾</span>`;
+    navSub.classList.add("nav-site-switch");
+    navSub.title = "Bấm để đổi nhà máy";
+    navSub.onclick = () => openSitePicker(false);
+  } else {
+    navSub.textContent = label;
+    navSub.classList.remove("nav-site-switch");
+    navSub.title = "";
+    navSub.onclick = null;
+  }
+}
+
+// forced=true: vừa đăng nhập, chưa chọn nhà máy nào trong số được phép — bắt buộc chọn,
+// không có nút đóng (mirror forcePasswordChange). forced=false: đổi nhà máy giữa chừng, dùng
+// modal() thường (đóng được) rồi tải lại trang để MỌI màn hình đọc đúng dữ liệu nhà máy mới —
+// đơn giản/an toàn hơn tự refresh từng màn hình rải rác khắp app, không cần đăng xuất lại.
+function openSitePicker(forced) {
+  const sites = (CURRENT_USER && CURRENT_USER.sites) || [];
+  const rows = sites.map((s) => `<button class="btn" data-site="${s.code}" style="width:100%;margin-bottom:8px;text-align:left">${s.label}</button>`).join("");
+  // "Tổng hợp 2 nhà máy" KHÔNG phải 1 nhà máy (không gọi /auth/select-site, không đổi
+  // current_site của phiên — mọi màn hình khác vẫn chỉ hiểu đúng 2 mã nhà máy thật) — chỉ là
+  // lối tắt mở thẳng tab "🌐 Tổng hợp" sẵn có ở trang Tổng quan (yêu cầu người dùng 2026-12-12:
+  // muốn thấy lựa chọn này ngay trong modal chọn nhà máy, không chỉ ở 3 tab trên Tổng quan).
+  // Không hiện khi forced=true (lần đầu đăng nhập BẮT BUỘC chọn đúng 1 nhà máy thật để các màn
+  // hình khác có dữ liệu mà đọc — "Tổng hợp" chỉ nên là lối tắt PHỤ sau khi đã có nhà máy).
+  const combinedRow = (!forced && sites.length > 1)
+    ? `<button class="btn sec" data-combined style="width:100%;margin-top:4px;text-align:left">🌐 Tổng hợp 2 nhà máy</button>`
+    : "";
+  const body = `<h2>🏭 Chọn nhà máy</h2>
+    <div class="muted" style="margin-bottom:12px">Chọn nhà máy để làm việc. ${forced ? "" : "Đổi được bất cứ lúc nào, không cần đăng xuất."}</div>
+    <div id="sp_rows">${rows}</div>
+    ${combinedRow}
+    <div id="sp_err" style="color:var(--red);font-size:13px;min-height:18px;margin-top:4px"></div>`;
+  if (forced) {
+    closeModal(false);
+    const bg = el(`<div class="modal-bg" id="modalbg"><div class="modal">${body}</div></div>`);
+    document.body.appendChild(bg);
+  } else {
+    modal(body);
+  }
+  $("sp_rows").querySelectorAll("button[data-site]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await POST("/auth/select-site", { site: btn.dataset.site });
+        if (forced) {
+          CURRENT_USER.current_site = btn.dataset.site;
+          closeModal(false);
+          enterApp();
+        } else {
+          location.reload();
+        }
+      } catch (e) { $("sp_err").textContent = e.message; }
+    };
+  });
+  const combinedBtn = document.querySelector("[data-combined]");
+  if (combinedBtn) {
+    combinedBtn.onclick = () => {
+      closeModal(false);
+      DASHBOARD_TAB = "combined";
+      COMBINED_PREVIEW_SITE = null;
+      gotoView("dashboard");
+    };
+  }
 }
 
 // Modal đổi mật khẩu lần đầu — KHÔNG cho đóng/bỏ qua cho tới khi đặt mật khẩu mạnh.
@@ -15557,7 +16322,7 @@ async function doLogin() {
     const data = await res.json();
     if (!res.ok) { $("li_err").textContent = data.detail || "Đăng nhập thất bại."; return; }
     TOKEN = data.token; localStorage.setItem("mes_token", TOKEN);
-    CURRENT_USER = data.user;
+    CURRENT_USER = { ...data.user, sites: data.sites, current_site: data.current_site };
     enterApp();
   } catch (e) { $("li_err").textContent = "Lỗi kết nối: " + e.message; }
 }

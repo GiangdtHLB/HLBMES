@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import new_id
+from ..common import Role, new_id
 from ..database import get_db
 from ..errors import DomainError, NotFoundError, PermissionError_
 from ..models.master import (BeerType, FinishedProduct, FinishedProductGroup, FinishedProductMonthlyPlan,
@@ -20,10 +20,11 @@ from ..models.warehouse import FactoryLocation
 from ..schemas import (BeerTypeIn, BeerTypeOut, FactoryLocationIn, FactoryLocationOut,
     FinishedProductGroupIn, FinishedProductGroupOut, FinishedProductIn, FinishedProductMonthlyPlanOut,
     FinishedProductOut, MaterialAltGroupIn, MaterialAltGroupOut, MaterialGroupIn,
-    MaterialGroupOut, MaterialIn, MaterialOut, MaterialQcGroupIn, MonthlyPlanRowIn, OpsSettingIn, OpsSettingOut,
+    MaterialGroupOut, MaterialIn, MaterialOut, MaterialQcGroupIn, MaterialSyncSitesIn, MaterialSyncSitesOut,
+    MonthlyPlanRowIn, OpsSettingIn, OpsSettingOut,
     PackingSpecIn, PackingSpecOut, ProductBrewSpecIn, ProductIn, ProductOut, SupplierIn, SupplierOut,
     UnitTypeCatalogIn, UnitTypeCatalogOut)
-from ..security import User, get_current_user, require_perm
+from ..security import User, get_current_user, require_perm, require_role
 from ..services import master_data, ops_setting as ops_setting_svc
 from ..services import qc_catalog
 
@@ -700,6 +701,17 @@ def delete_material(material_id: str, db: Session = Depends(get_db),
     master_data.delete_material(db, material_id, user)
 
 
+# Đa nhà máy — đồng bộ Danh mục Nguyên vật liệu sang (các) nhà máy khác, CHỈ admin (quyết định
+# người dùng 2026-12-12: khoá cứng theo role, không qua permission cấp phát riêng, vì thao tác
+# ghi thẳng vào database của nhà máy KHÁC — xem services/master_data.py::sync_materials_to_sites).
+@router.post("/materials/sync-sites", response_model=MaterialSyncSitesOut)
+def sync_materials_to_sites(payload: MaterialSyncSitesIn, db: Session = Depends(get_db),
+                            user: User = Depends(get_current_user)):
+    require_role(user, Role.ADMIN)
+    results = master_data.sync_materials_to_sites(db, payload.material_ids, payload.target_sites, user)
+    return {"results": results}
+
+
 # ---- Danh sách material_id có chỉ tiêu bắt buộc (ẩn nút "Xem chỉ tiêu" cho NVL không cần) ----
 # params_only=true: chỉ material_id có >=1 chỉ tiêu THẬT SỰ (bỏ qua Nguyên liệu chính/phụ chỉ
 # cần Số lô KCS/Số LOT NCC) — dùng ở "Danh sách lô (FIFO)" để ẩn "Xem chỉ tiêu" khi bấm vào chỉ
@@ -755,4 +767,6 @@ def update_ops_settings(payload: OpsSettingIn, db: Session = Depends(get_db),
                                            payload.erp_order_volume_tolerance_hl,
                                            payload.session_hours,
                                            payload.max_brewing_minutes,
-                                           payload.filter_batch_target_l)
+                                           payload.filter_batch_target_l,
+                                           payload.filling_line_label,
+                                           payload.energy_station_label)

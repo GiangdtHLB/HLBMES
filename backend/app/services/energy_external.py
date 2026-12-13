@@ -33,12 +33,12 @@ from sqlalchemy.orm import Session
 from ..errors import DomainError
 from . import integration_connection as sqlconn_svc
 
-# Deployment này CHỈ phục vụ nhà máy Đông Mai — site "hl" (Hạ Long) đã bị gỡ (2026-09-11,
-# yêu cầu người dùng: không dùng bất kỳ kết nối CSDL nào liên quan nhà máy Hạ Long). Vẫn giữ
-# dict theo "site" (thay vì hardcode phẳng) để không phải đổi chữ ký các hàm bên dưới nếu sau
-# này cần thêm site khác.
-SITE_PURPOSE = {"dm": "energy_dm"}
-SITE_LABELS = {"dm": "Đông Mai"}
+# Site "hl" (Hạ Long) đã bị gỡ hồi 2026-09-11 (yêu cầu người dùng lúc đó: không dùng bất kỳ
+# kết nối CSDL nào liên quan nhà máy Hạ Long — trước khi kiến trúc đa nhà máy hiện tại tồn
+# tại). Bật lại 2026-12-12 theo yêu cầu người dùng, dùng cho đúng CSDL_NL_HL của Nhà Máy Hạ
+# Long trong kiến trúc đa nhà máy mới (mỗi nhà máy 1 database riêng — xem site_registry.py).
+SITE_PURPOSE = {"dm": "energy_dm", "hl": "energy_hl"}
+SITE_LABELS = {"dm": "Đông Mai", "hl": "Nhà Máy Hạ Long"}
 _STATION_MARKERS = ("Trạm", "Máy phát")
 
 

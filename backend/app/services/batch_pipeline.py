@@ -18,7 +18,7 @@ from sqlalchemy import false, func, select, true, update
 from sqlalchemy.orm import Session
 
 from ..audit import record_audit
-from ..common import DeviationState, execute_in_chunks, new_id, utcnow
+from ..common import DeviationState, execute_in_chunks, lock_for_update, new_id, utcnow
 from ..errors import DomainError, NotFoundError
 from ..models.audit import AuditLog
 from ..models.batch_pipeline import (
@@ -336,7 +336,7 @@ def _tank_status(db: Session, tank: BatchTank, ctx: dict = None) -> str:
 
 
 # Thời gian trung bình từ "bước 9" (bắt đầu chuyển dịch từ Nồi lắng xoáy sang tank lên men,
-# WHP1/WHP2 ->WC1/WC2 — xem brewhouse_external.STEP_LABELS_BY_EQUIPMENT) tới lúc kết thúc bước
+# WHP1/WHP2 ->WC1/WC2 — xem Tích hợp › Ánh xạ SCADA, services/scada_mapping.py) tới lúc kết thúc bước
 # cuối của Nồi lắng xoáy đó — đo trực tiếp trên log hệ nấu thật (services/brewhouse_log.py), 127
 # mẻ (Nồi lắng xoáy 1+2, loại trừ mẻ còn dở/gián đoạn ghi log), trung bình 78,2 phút — yêu cầu
 # người dùng 2026-11-12: "ngày vào dịch của tất cả các mẻ này, bạn lấy thời gian kết thúc của mẻ
@@ -1685,15 +1685,15 @@ def _assert_no_ebr_signature(db: Session, entity_id: str) -> None:
 
 
 def _lock_origin(db: Session, source: BatchFilterLotSource):
-    """Khóa hàng (SELECT ... FOR UPDATE) tank/lô lọc NGUỒN của 1 khoản rút — tuần tự hoá đọc-
-    rồi-ghi on_hand khi 2 thao tác (Kết thúc mẻ lọc/Xóa mẻ lọc/Xóa lô lọc) cùng lúc động vào
-    CÙNG 1 nguồn, tránh mất-cập-nhật (lost update) trên DB có row-lock thật (SQL Server/
-    Postgres — SQLite bỏ qua, xem 2026-09-03, audit pipeline "Mẻ SX" đợt 2)."""
+    """Khóa hàng THẬT (lock_for_update — WITH (UPDLOCK, ROWLOCK) trên MSSQL, with_for_update()
+    một mình KHÔNG khoá gì trên SQL Server, xem common.py::lock_for_update) tank/lô lọc NGUỒN
+    của 1 khoản rút — tuần tự hoá đọc-rồi-ghi on_hand khi 2 thao tác (Kết thúc mẻ lọc/Xóa mẻ
+    lọc/Xóa lô lọc) cùng lúc động vào CÙNG 1 nguồn, tránh mất-cập-nhật (lost update)."""
     if source.source_type == "filter_lot":
-        return db.execute(select(BatchFilterLot).where(
-            BatchFilterLot.filter_lot_id == source.source_filter_lot_id).with_for_update()).scalar_one_or_none()
-    return db.execute(select(BatchTank).where(
-        BatchTank.tank_id == source.source_tank_id).with_for_update()).scalar_one_or_none()
+        return db.execute(lock_for_update(select(BatchFilterLot).where(
+            BatchFilterLot.filter_lot_id == source.source_filter_lot_id), BatchFilterLot)).scalar_one_or_none()
+    return db.execute(lock_for_update(select(BatchTank).where(
+        BatchTank.tank_id == source.source_tank_id), BatchTank)).scalar_one_or_none()
 
 
 def finish_filter_lot_batch(db: Session, batch_link_id: str, draws: list[dict],
@@ -1808,11 +1808,11 @@ def delete_filter_lot_batch(db: Session, batch_link_id: str, user: User) -> Batc
         raise DomainError("Đây là mẻ lọc duy nhất của lô lọc này — xóa cả lô lọc nếu muốn bỏ hẳn.")
     draws = list_batch_draws(db, batch_link_id)
     this_total = sum((d.dich_nha_hl or 0.0) for d in draws) + (b.nuoc_bai_khi_hl or 0.0)
-    # with_for_update(): khóa lô lọc TRƯỚC khi so sánh tồn đã tách lô TP — 2 thao tác đồng thời
-    # (VD tách lô TP + xóa mẻ lọc) trên CÙNG lô lọc có thể cùng đọc on_hand cũ (2026-09-03, audit
-    # pipeline "Mẻ SX" đợt 2).
-    fl = db.execute(select(BatchFilterLot).where(
-        BatchFilterLot.filter_lot_id == fl.filter_lot_id).with_for_update()).scalar_one()
+    # lock_for_update(): khóa THẬT lô lọc TRƯỚC khi so sánh tồn đã tách lô TP — 2 thao tác đồng
+    # thời (VD tách lô TP + xóa mẻ lọc) trên CÙNG lô lọc có thể cùng đọc on_hand cũ (2026-09-03,
+    # audit pipeline "Mẻ SX" đợt 2; with_for_update() một mình không khoá gì trên SQL Server).
+    fl = db.execute(lock_for_update(select(BatchFilterLot).where(
+        BatchFilterLot.filter_lot_id == fl.filter_lot_id), BatchFilterLot)).scalar_one()
     consumed = (fl.volume_hl or 0.0) - (fl.on_hand or 0.0)
     remaining_after = (fl.volume_hl or 0.0) - this_total
     if consumed > remaining_after + 1e-6:
@@ -2086,11 +2086,11 @@ def split_filter_lot_to_pack_lot(db: Session, filter_lot_id: str, payload: dict,
     if qty <= 0:
         raise DomainError("Số lượng cấp chiết (lít) phải lớn hơn 0.")
     qty_hl = qty / L_PER_HL
-    # with_for_update(): khóa lô lọc TRƯỚC khi check "đủ tồn" — 2 request tách lô TP gần như
-    # đồng thời từ CÙNG lô lọc có thể cùng đọc on_hand cũ rồi cùng qua được check, tách vượt tồn
-    # thật (2026-09-03, audit pipeline "Mẻ SX" đợt 2).
-    fl = db.execute(select(BatchFilterLot).where(
-        BatchFilterLot.filter_lot_id == filter_lot_id).with_for_update()).scalar_one()
+    # lock_for_update(): khóa THẬT lô lọc TRƯỚC khi check "đủ tồn" — 2 request tách lô TP gần
+    # như đồng thời từ CÙNG lô lọc có thể cùng đọc on_hand cũ rồi cùng qua được check, tách vượt
+    # tồn thật (2026-09-03, audit pipeline "Mẻ SX" đợt 2).
+    fl = db.execute(lock_for_update(select(BatchFilterLot).where(
+        BatchFilterLot.filter_lot_id == filter_lot_id), BatchFilterLot)).scalar_one()
     if qty_hl > fl.on_hand + 1e-6:
         raise DomainError(f"Không đủ tồn để tách — lô lọc còn {fl.on_hand:g} hl ({fl.on_hand * L_PER_HL:g} lít), "
                          f"yêu cầu tách {qty:g} lít.")
@@ -2192,13 +2192,13 @@ def update_pack_lot_qty(db: Session, pack_lot_id: str, qty: float, user: User) -
         raise DomainError("Lô thành phẩm đã nhập kho thành phẩm — không thể sửa số lượng cấp chiết.")
     if qty <= 0:
         raise DomainError("Số lượng cấp chiết (lít) phải lớn hơn 0.")
-    # with_for_update(): khóa CẢ lô TP (đọc p.qty cũ) LẪN lô lọc nguồn (đọc/ghi on_hand) trước
-    # khi tính chênh lệch — 2 request sửa SL cấp chiết gần như đồng thời có thể cùng đọc giá trị
-    # cũ rồi cùng ghi, làm sai on_hand lô lọc (2026-09-03, audit pipeline "Mẻ SX" đợt 2).
-    p = db.execute(select(BatchPackLot).where(
-        BatchPackLot.pack_lot_id == pack_lot_id).with_for_update()).scalar_one()
-    fl = db.execute(select(BatchFilterLot).where(
-        BatchFilterLot.filter_lot_id == p.filter_lot_id).with_for_update()).scalar_one()
+    # lock_for_update(): khóa THẬT CẢ lô TP (đọc p.qty cũ) LẪN lô lọc nguồn (đọc/ghi on_hand)
+    # trước khi tính chênh lệch — 2 request sửa SL cấp chiết gần như đồng thời có thể cùng đọc
+    # giá trị cũ rồi cùng ghi, làm sai on_hand lô lọc (2026-09-03, audit pipeline "Mẻ SX" đợt 2).
+    p = db.execute(lock_for_update(select(BatchPackLot).where(
+        BatchPackLot.pack_lot_id == pack_lot_id), BatchPackLot)).scalar_one()
+    fl = db.execute(lock_for_update(select(BatchFilterLot).where(
+        BatchFilterLot.filter_lot_id == p.filter_lot_id), BatchFilterLot)).scalar_one()
     delta_hl = (qty - p.qty) / L_PER_HL
     if delta_hl > fl.on_hand + 1e-6:
         raise DomainError(f"Không đủ tồn để tăng số lượng — lô lọc còn {fl.on_hand:g} hl "
@@ -2296,10 +2296,10 @@ def delete_pack_lot(db: Session, pack_lot_id: str, user: User, reason: str = Non
         raise DomainError("Lô thành phẩm đã nhập kho thành phẩm — không thể xóa.")
     if p.approved and not (reason or "").strip():
         raise DomainError("Lô thành phẩm đã được duyệt KCS — phải nhập lý do xóa.")
-    # with_for_update(): khóa lô lọc trước khi hoàn on_hand — cùng lớp race với split/update qty
-    # (2026-09-03, audit pipeline "Mẻ SX" đợt 2).
-    fl = db.execute(select(BatchFilterLot).where(
-        BatchFilterLot.filter_lot_id == p.filter_lot_id).with_for_update()).scalar_one()
+    # lock_for_update(): khóa THẬT lô lọc trước khi hoàn on_hand — cùng lớp race với split/
+    # update qty (2026-09-03, audit pipeline "Mẻ SX" đợt 2).
+    fl = db.execute(lock_for_update(select(BatchFilterLot).where(
+        BatchFilterLot.filter_lot_id == p.filter_lot_id), BatchFilterLot)).scalar_one()
     fl.on_hand = round(fl.on_hand + p.qty / L_PER_HL, 3)
     _sync_filter_lot_status(fl)
     for u in list_pack_lot_materials(db, pack_lot_id):
@@ -2358,16 +2358,23 @@ def approve_pack_lot(db: Session, pack_lot_id: str, user: User, reason: Optional
         # nghiệp vụ cần hiển thị/sửa lại sau này.
         if not (reason or "").strip():
             raise DomainError("Lô có chỉ tiêu FAIL hoặc còn Deviation mở — Trưởng phòng KCS phải nhập lý do duyệt.")
-    # with_for_update(): khóa lô TP trước khi ghi approved — 2 lần bấm "Duyệt KCS" gần như đồng
-    # thời đều có thể qua được check "p.approved" ở trên rồi cùng ghi audit (cùng lớp race đã
-    # sửa cho split/update_qty, 2026-09-15).
-    p = db.execute(select(BatchPackLot).where(
-        BatchPackLot.pack_lot_id == pack_lot_id).with_for_update()).scalar_one()
-    if p.approved:
+    # UPDATE nguyên tử có điều kiện (WHERE approved = false) THAY cho with_for_update() cũ —
+    # with_for_update() KHÔNG có tác dụng thật trên dialect SQL Server của SQLAlchemy
+    # (MSSQLCompiler.for_update_clause() luôn trả chuỗi rỗng, xem _lock_lot/
+    # _adjust_lot_quantity_atomic ở services/warehouse.py, lỗi #1 "ultrareview") nên 2 lần bấm
+    # "Duyệt KCS" gần như đồng thời vẫn có thể cùng qua được check "p.approved" rồi cùng ghi audit
+    # — phát hiện qua audit cuongpx 2026-12-09 (sự cố production 06/12 cũng từ cùng lỗ hổng này ở
+    # chỗ khác). UPDATE nguyên tử đúng bất kể dialect có khóa dòng thật hay không: request thứ 2
+    # chỉ chạy UPDATE sau khi request thứ nhất đã commit/rollback, rowcount=0 nếu approved đã là
+    # true lúc đó.
+    result = db.execute(
+        update(BatchPackLot)
+        .where(BatchPackLot.pack_lot_id == pack_lot_id, BatchPackLot.approved == false())
+        .values(approved=True, approved_by=user.username, approved_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
         raise DomainError("Lô thành phẩm này đã được duyệt.")
-    p.approved = True
-    p.approved_by = user.username
-    p.approved_at = utcnow()
     record_audit(db, entity_type="batch_pack_lot", entity_id=pack_lot_id, action="approve", actor=user,
                 reason=reason)
     db.commit()
@@ -2394,6 +2401,13 @@ def save_pack_lot_allocations(db: Session, pack_lot_id: str, allocations: list[d
     p = get_pack_lot(db, pack_lot_id)
     _assert_unlocked(p)
     _assert_no_ebr_signature(db, pack_lot_id)
+    # Khoá THẬT lô TP trước khi đọc pack_allocations để merge — nếu không, 2 request Lưu gần
+    # như đồng thời (hoặc Lưu đang chạy song song với release_pack_lot_allocation) có thể đọc
+    # cùng 1 bản JSON cũ rồi ghi đè nhau (lost update), làm mất cờ `released`/pallet_codes đã
+    # tạo — nghi vấn gây ra 5 trường hợp release trùng cách nhau nhiều phút/ngày trong sự cố
+    # production 2026-12-12 (khác với race <60s do thiếu khoá ở release_pack_lot_allocation).
+    p = db.execute(lock_for_update(select(BatchPackLot).where(
+        BatchPackLot.pack_lot_id == pack_lot_id), BatchPackLot)).scalar_one()
     existing_by_id = {r["row_id"]: r for r in (p.pack_allocations or []) if r.get("row_id")}
     released_ids = {rid for rid, r in existing_by_id.items() if r.get("released")}
     incoming = [a for a in (allocations or []) if a.get("spec_id") and float(a.get("quantity") or 0) > 0]
@@ -2496,11 +2510,13 @@ def release_pack_lot_allocation(db: Session, pack_lot_id: str, row_id: str, user
         raise NotFoundError("Quy cách đóng gói không tồn tại.")
     if spec.finished_product_id != p.finished_product_id:
         raise DomainError(f"Quy cách '{spec.code}' không thuộc SKU của lô thành phẩm này.")
-    # with_for_update(): khóa lô TP trước khi ghi — 2 lần bấm gần như đồng thời cùng dòng đều có
-    # thể qua check "released" ở trên rồi cùng tạo pallet trùng (cùng lớp race đã sửa nhiều nơi
-    # khác trong module này, 2026-09-15/20).
-    p = db.execute(select(BatchPackLot).where(
-        BatchPackLot.pack_lot_id == pack_lot_id).with_for_update()).scalar_one()
+    # lock_for_update(): khóa THẬT lô TP trước khi ghi (WITH (UPDLOCK, ROWLOCK) trên MSSQL —
+    # with_for_update() một mình không khoá gì trên SQL Server, xem common.py::lock_for_update)
+    # — 2 lần bấm gần như đồng thời cùng dòng đều có thể qua check "released" ở trên rồi cùng
+    # tạo pallet trùng. Đây chính là lỗi gây sự cố production 2026-12-12: dòng c82754e0 (5.400
+    # thùng) được release 2 lần cách nhau 15 giây, sinh thừa 54 pallet "ma".
+    p = db.execute(lock_for_update(select(BatchPackLot).where(
+        BatchPackLot.pack_lot_id == pack_lot_id), BatchPackLot)).scalar_one()
     rows = list(p.pack_allocations or [])
     if rows[idx].get("released"):
         raise DomainError("Dòng này đã được Duyệt nhập kho thành phẩm rồi.")
@@ -2529,10 +2545,14 @@ def release_pack_lot_allocation(db: Session, pack_lot_id: str, row_id: str, user
             f"(còn trống {max(loc.capacity - used, 0)}/{loc.capacity}).")
     pallet_codes = []
     for case_count in case_counts:
+        # record_build_audit=False: gộp audit vào ĐÚNG 1 dòng "release_pack_allocation" bên
+        # dưới (đã kèm đủ pallet_codes) thay vì 1 dòng/pallet — giảm số lần lấy khoá CSDL tuần
+        # tự (_acquire_db_lock), rút ngắn giao dịch (sự cố production 2026-12-06/12: release
+        # 54 pallet mất 24-79 giây, xem wms.py::_build_pallet).
         pallet = wms_svc._build_pallet(db, {
             "product": product_name, "lot_code": lot_code,
             "case_count": case_count, "units_per_case": pack_size,
-        }, user, source="production")
+        }, user, source="production", record_build_audit=False)
         pallet.location_id = loc.loc_id
         pallet.status = "stored"
         genealogy.add_edge(db, from_type="batch_pack_lot", from_id=pack_lot_id, to_type="pallet",

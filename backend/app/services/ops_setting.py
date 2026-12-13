@@ -43,7 +43,9 @@ def update_settings(db: Session, empty_cct_tolerance_hl: float, empty_bbt_tolera
                     erp_order_volume_tolerance_hl: float = 5.0,
                     session_hours: int = 8760,
                     max_brewing_minutes: int = 480,
-                    filter_batch_target_l: float = 200000.0) -> OpsSetting:
+                    filter_batch_target_l: float = 200000.0,
+                    filling_line_label: str = None,
+                    energy_station_label: str = None) -> OpsSetting:
     if session_hours <= 0:
         raise DomainError("Thời hạn phiên đăng nhập (giờ) phải lớn hơn 0.")
     if max_brewing_minutes <= 0:
@@ -70,6 +72,8 @@ def update_settings(db: Session, empty_cct_tolerance_hl: float, empty_bbt_tolera
     s.session_hours = session_hours
     s.max_brewing_minutes = max_brewing_minutes
     s.filter_batch_target_l = filter_batch_target_l
+    s.filling_line_label = (filling_line_label or "").strip() or None
+    s.energy_station_label = (energy_station_label or "").strip() or None
     s.updated_by = user.username
     s.updated_at = utcnow()
     db.commit()

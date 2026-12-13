@@ -331,11 +331,19 @@ def approve_with_signature(db: Session, version_id: str, user: User, password: s
     enforce_sod(rv.created_by, user, "duyệt công thức")
     if not (change_reason or "").strip():
         raise DomainError("Phải nêu lý do thay đổi (change control).")
-    # Re-authentication cho chữ ký điện tử (21 CFR Part 11).
+    # Re-authentication cho chữ ký điện tử (21 CFR Part 11) — LUÔN tra tài khoản ở database
+    # mặc định (app/database.py::get_identity_db), KHÔNG dùng `db` (có thể đang trỏ vào
+    # database của nhà máy đang chọn, không có bảng app_user — đa nhà máy, xác nhận người
+    # dùng 2026-12-12).
+    from ..database import SessionLocal
     from ..models.auth import User as UserModel
-    u = db.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
-    if not u or not verify_password(password or "", u.password_hash):
-        raise PermissionError_("Xác thực lại thất bại: mật khẩu không đúng (yêu cầu cho chữ ký điện tử).")
+    idb = SessionLocal()
+    try:
+        u = idb.execute(select(UserModel).where(UserModel.username == user.username)).scalar_one_or_none()
+        if not u or not verify_password(password or "", u.password_hash):
+            raise PermissionError_("Xác thực lại thất bại: mật khẩu không đúng (yêu cầu cho chữ ký điện tử).")
+    finally:
+        idb.close()
 
     baseline = _latest_effective(db, rv.recipe_id, exclude_id=rv.version_id)
     diff = diff_versions(db, baseline.version_id, rv.version_id) if baseline else {

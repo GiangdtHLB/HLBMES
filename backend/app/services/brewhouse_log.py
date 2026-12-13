@@ -41,6 +41,7 @@ from ..errors import DomainError
 from ..logging_config import get_logger
 from ..models.brewhouse_log import BrewhouseStepLog
 from . import brewhouse_external
+from . import scada_mapping as scada_mapping_svc
 
 log = get_logger("mes.brewhouse_log")
 
@@ -89,10 +90,11 @@ def _s(v) -> Optional[str]:
     return None if v is None else str(v)
 
 
-def _open_step(equipment_id: int, status: dict, now: datetime, data_gap: bool = False) -> BrewhouseStepLog:
+def _open_step(equipment_id: int, status: dict, now: datetime, data_gap: bool = False,
+               equipment_name: Optional[str] = None) -> BrewhouseStepLog:
     return BrewhouseStepLog(
         equipment_id=equipment_id,
-        equipment_name=brewhouse_external.EQUIPMENT_NAMES.get(equipment_id, f"Thiết bị {equipment_id}"),
+        equipment_name=equipment_name or f"Thiết bị {equipment_id}",
         ba_year=status.get("ba_year"),
         ba_order_no=_s(status.get("ba_order_no")),
         ba_batch_no=_s(status.get("ba_batch_no")),
@@ -131,13 +133,15 @@ def process_tick(db: Session, overview: dict, gap_seconds: float = 0.0) -> None:
     now = utcnow()
     is_gap = gap_seconds > GAP_THRESHOLD_SECONDS
     equipment = overview.get("equipment") or {}
-    for equipment_id in brewhouse_external.EQUIPMENT_NAMES:
+    names = scada_mapping_svc.equipment_names(db, "dm", brewhouse_external.DOMAIN)
+    for equipment_id in names:
         status = equipment.get(equipment_id)
         if not status or not status.get("available", True):
             continue  # mất kết nối/thiếu dữ liệu thiết bị này — bỏ qua tick, không coi là Idle
 
         open_row = _get_open_row(db, equipment_id)
         is_idle = status.get("eop_state_label") == "idle"
+        equipment_name = names.get(equipment_id)
 
         if is_idle:
             if open_row is not None:
@@ -145,14 +149,14 @@ def process_tick(db: Session, overview: dict, gap_seconds: float = 0.0) -> None:
             continue
 
         if open_row is None:
-            db.add(_open_step(equipment_id, status, now, data_gap=is_gap))
+            db.add(_open_step(equipment_id, status, now, data_gap=is_gap, equipment_name=equipment_name))
             continue
 
         step_changed = open_row.step_no != status.get("step_no")
         batch_changed = (open_row.ba_year, open_row.ba_order_no, open_row.ba_batch_no) != _batch_key(status)
         if step_changed or batch_changed:
             _close_step(open_row, status, now, data_gap=is_gap)
-            db.add(_open_step(equipment_id, status, now, data_gap=is_gap))
+            db.add(_open_step(equipment_id, status, now, data_gap=is_gap, equipment_name=equipment_name))
         # else: vẫn giữa bước cũ, không có gì để log
 
 
