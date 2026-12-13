@@ -754,6 +754,29 @@ async function renderCompanyOverviewTab() {
       ${series.length ? CH.groupedN(categories, series, { height: 150, fullNumbers: true, unit: unit || "" }) : '<div class="muted">Không có dữ liệu.</div>'}
     </div>`;
   };
+  // Số thuần (không biểu đồ) — 1 ô to/chỉ tiêu, kèm breakdown theo nhà máy bên dưới (yêu cầu
+  // người dùng 2026-12-13: "Tank đang dùng", "Lít lên men", "Cảnh báo" không cần trực quan hoá
+  // bằng cột, chỉ cần số). Dùng được sitesForChart = 1 site (màn "Xem nhanh") hay nhiều site
+  // (màn "Tổng hợp") — khi >1 site, dòng breakdown liệt kê từng nhà máy; khi đúng 1, bỏ dòng đó
+  // vì tổng đã chính là số của nhà máy đó.
+  const numberCard = (icon, title, categories, fields, sitesForChart, unit) => {
+    const ok = sitesForChart.filter(s => s.ok);
+    const tiles = categories.map((cat, i) => {
+      const f = fields[i];
+      const total = ok.reduce((sum, s) => sum + (s[f] || 0), 0);
+      const breakdown = ok.length > 1
+        ? `<div class="muted" style="font-size:12px;margin-top:2px">${ok.map(s => `${esc(s.label)} ${s[f] || 0}`).join(" · ")}</div>` : "";
+      return `<div style="min-width:110px">
+        <div class="muted" style="font-size:12px">${esc(cat)}</div>
+        <div style="font-size:28px;font-weight:700">${total}${unit ? ` <span style="font-size:14px;font-weight:400" class="muted">${esc(unit)}</span>` : ""}</div>
+        ${breakdown}
+      </div>`;
+    }).join("");
+    return `<div class="panel" style="flex:1;min-width:230px;margin-bottom:0">
+      <h2>${icon} ${title}</h2>
+      ${ok.length ? `<div style="display:flex;gap:20px;flex-wrap:wrap">${tiles}</div>` : '<div class="muted">Không có dữ liệu.</div>'}
+    </div>`;
+  };
   // Mẻ nấu/Dịch nấu theo THÁNG 1→12 + cột lũy kế cuối (field *_by_month là mảng 12 phần tử, xem
   // dashboard.py::company_overview — TÁI DÙNG monthly_production_overview()) — gộp nhiều nhà
   // máy trong CÙNG 1 biểu đồ vì 2 chỉ tiêu này cộng được qua nhà máy (cùng đơn vị mẻ/lít).
@@ -794,10 +817,10 @@ async function renderCompanyOverviewTab() {
     ${dashRow(monthlyChartCard("🔥", "Mẻ nấu", "me_nau_by_month", "me_nau_luy_ke_nam", sitesForChart))}
     ${dashRow(monthlyChartCard("💧", "Dịch nấu", "wort_l_by_month", "wort_l_luy_ke_nam", sitesForChart, "triệu lít", 1_000_000, 2))}
     <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Bia đang lên men (tank) &middot; Cảnh báo cần xử lý (hiện tại)</h3>
-    ${dashRow(chartCard("🛢️", "Tank đang dùng / Tổng", ["Đang dùng", "Tổng"], ["tank_dang_dung", "tank_tong"], sitesForChart))}
-    ${dashRow(chartCard("🍺", "Lít lên men", ["Đủ ngày", "Chưa đủ ngày"], ["ferment_du_ngay_hl", "ferment_chua_du_hl"], sitesForChart, "lít"))}
-    ${dashRow(chartCard("🚨", "Cảnh báo", ["QC fail", "Hold/Release", "Deviation", "Chưa duyệt"],
-      ["qc_fail_count", "hold_count", "deviation_count", "chua_duyet_count"], sitesForChart))}
+    ${dashRow(numberCard("🛢️", "Tank đang dùng / Tổng", ["Đang dùng", "Tổng"], ["tank_dang_dung", "tank_tong"], sitesForChart)
+      + numberCard("🍺", "Lít lên men", ["Đủ ngày", "Chưa đủ ngày"], ["ferment_du_ngay_hl", "ferment_chua_du_hl"], sitesForChart, "lít")
+      + numberCard("🚨", "Cảnh báo", ["QC fail", "Hold/Release", "Deviation", "Chưa duyệt"],
+        ["qc_fail_count", "hold_count", "deviation_count", "chua_duyet_count"], sitesForChart))}
     <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Số chỉ tiêu QC FAIL theo công đoạn (theo tháng, cột cuối là lũy kế năm)</h3>
     ${sitesForChart.map(s => dashRow(stageMonthChart(s))).join("")}`;
   const fillingGroupTitle = COMBINED_PREVIEW_SITE ? "Sản lượng chiết" : "Sản lượng chiết (mỗi nhà máy 1 đơn vị riêng)";
@@ -814,9 +837,7 @@ async function renderCompanyOverviewTab() {
     ${dashRow(skeletonPanel("🔥", "Mẻ nấu", 1, 420))}
     ${dashRow(skeletonPanel("💧", "Dịch nấu", 1, 420))}
     <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Bia đang lên men (tank) &middot; Cảnh báo cần xử lý (hiện tại)</h3>
-    ${dashRow(skeletonPanel("🛢️", "Tank đang dùng / Tổng", 1, 300))}
-    ${dashRow(skeletonPanel("🍺", "Lít lên men", 1, 300))}
-    ${dashRow(skeletonPanel("🚨", "Cảnh báo", 1, 300))}
+    ${dashRow(skeletonPanel("🛢️", "Tank đang dùng / Tổng", 1, 230) + skeletonPanel("🍺", "Lít lên men", 1, 230) + skeletonPanel("🚨", "Cảnh báo", 1, 230))}
     <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Số chỉ tiêu QC FAIL theo công đoạn (theo tháng, cột cuối là lũy kế năm)</h3>
     ${skeletonSites.map(s => dashRow(skeletonPanel("✅", `${s.label} — QC fail theo công đoạn`, 1, 420))).join("")}`;
   // "Ngày gần nhất" (gọn, Ca1/Ca2/Ca3) gộp chung 1 hàng cho mọi nhà máy; "theo tháng" (13 cột)
@@ -12171,10 +12192,9 @@ VIEWS.ai = async function () {
 VIEWS.integration = async function () {
   const isAdmin = CURRENT_USER && CURRENT_USER.role === "admin";
   const itgTab = SUB.integration || "gateway";
-  let keys = [], hooks = [], sqlConns = [], txngConfig = null, txngLog = [], scadaEquipment = [], scadaStepLabels = [], scadaFieldMapping = [];
+  let keys = [], hooks = [], sqlConns = [], scadaEquipment = [], scadaStepLabels = [], scadaFieldMapping = [];
   if (isAdmin) {
-    [keys, hooks, sqlConns, txngConfig, txngLog, scadaEquipment, scadaStepLabels, scadaFieldMapping] = await Promise.all([GET("/integration/keys"), GET("/integration/webhooks"), GET("/integration/connections"),
-      GET("/integration/txng/config"), GET("/integration/txng/sync-log?limit=50"),
+    [keys, hooks, sqlConns, scadaEquipment, scadaStepLabels, scadaFieldMapping] = await Promise.all([GET("/integration/keys"), GET("/integration/webhooks"), GET("/integration/connections"),
       GET("/integration/scada-mapping/equipment?site=dm&domain=brewhouse"), GET("/integration/scada-mapping/step-labels?site=dm&domain=brewhouse"),
       GET("/integration/scada-mapping/field-mapping?site=dm&domain=filling_30k")]);
   }
@@ -12185,58 +12205,8 @@ VIEWS.integration = async function () {
       <a href="#" data-itg="import" class="${itgTab === "import" ? "active" : ""}">📥 Tích hợp dữ liệu (Import)</a>
       <a href="#" data-itg="dbconn" class="${itgTab === "dbconn" ? "active" : ""}">🗄️ Kết nối CSDL</a>
       <a href="#" data-itg="scada" class="${itgTab === "scada" ? "active" : ""}">🏭 Ánh xạ SCADA</a>
-      <a href="#" data-itg="txng" class="${itgTab === "txng" ? "active" : ""}">🌐 Truy xuất nguồn gốc Quốc gia</a>
     </div>
     <div id="intg-import" style="display:${itgTab === "import" ? "" : "none"}"></div>
-    <div id="intg-txng" style="display:${itgTab === "txng" ? "" : "none"}">
-      <div class="panel"><h2>Kết nối Cổng Truy xuất nguồn gốc sản phẩm, hàng hóa Quốc gia</h2>
-        <div class="muted" style="margin-bottom:8px">
-          Phác thảo khung kết nối tới <code class="k">quantri.truyxuatnguongoc.gov.vn</code> (OAuth2 client_credentials).
-          Client Id/Secret do Trung tâm Mã số, Mã vạch Quốc gia cấp sau khi đăng ký kết nối (thủ tục hành chính, không làm qua API được).
-          Hiện <b>chưa</b> tự động đẩy dữ liệu từ Lệnh nấu/Mẻ sản xuất/Kho thành phẩm — chỉ mới có khung kết nối + gửi thử thủ công bên dưới,
-          cần Client Id/Secret + sandbox thật để xác nhận đúng hình dạng dữ liệu trước khi lắp vào các luồng nghiệp vụ.
-        </div>
-        ${isAdmin ? `
-        <div class="row" style="flex-wrap:wrap;align-items:flex-end">
-          <div class="field"><label><input type="checkbox" id="tx_enabled" ${txngConfig.enabled ? "checked" : ""}/> Kích hoạt</label></div>
-          <div class="field"><label>Client Id</label><input id="tx_client_id" value="${esc(txngConfig.client_id || "")}" placeholder="do Trung tâm cấp"/></div>
-          <div class="field"><label>Client Secret</label><input id="tx_client_secret" type="password" placeholder="${txngConfig.client_secret_set ? "(để trống nếu không đổi)" : "do Trung tâm cấp"}"/></div>
-          <div class="field" style="flex:1;min-width:280px"><label>SSO URL (lấy token)</label><input id="tx_sso_url" value="${esc(txngConfig.sso_url)}" style="width:100%"/></div>
-          <div class="field" style="flex:1;min-width:280px"><label>API base URL</label><input id="tx_api_base_url" value="${esc(txngConfig.api_base_url)}" style="width:100%"/></div>
-          <button class="btn" id="tx_save">Lưu cấu hình</button>
-          <button class="btn sec" id="tx_test">Kiểm tra kết nối</button>
-        </div>
-        <div class="muted" style="margin-top:4px">${txngConfig.updated_by ? `Sửa lần cuối: ${esc(txngConfig.updated_by)} · ${fmt(txngConfig.updated_at)}` : "Chưa có cấu hình."}</div>
-        <div id="tx_test_result" class="muted" style="margin-top:8px"></div>
-
-        <h3 style="margin-top:18px">Gửi thử 1 dịch vụ</h3>
-        <div class="muted" style="margin-bottom:8px">Gửi 1 payload JSON tự soạn lên Cổng (để kiểm tra khi đã có sandbox thật) — không tự lấy dữ liệu từ MES.</div>
-        <div class="row" style="flex-wrap:wrap">
-          <div class="field"><label>Dịch vụ</label><select id="tx_svc">
-            <option value="lenh_san_xuat">Lệnh sản xuất (/txng/v5/LenhSanXuat)</option>
-            <option value="che_bien_dong_goi">Sự kiện chế biến, đóng gói (/txng/v5/ChuoiSanXuat)</option>
-            <option value="kho_tong">Sự kiện kho tổng (/txng/v5/ChuoiSanXuat)</option>
-          </select></div>
-          <div class="field"><label>entity_id (mã bản ghi MES, chỉ để ghi log)</label><input id="tx_entity_id" value="test"/></div>
-        </div>
-        <div class="field"><label>Payload JSON</label><textarea id="tx_payload" rows="6" style="width:100%;font-family:monospace" placeholder='{"ngayBatDau":"2026-12-04", ...}'>{}</textarea></div>
-        <button class="btn sec" id="tx_send">Gửi thử</button>
-        <div id="tx_send_result" class="muted" style="margin-top:8px"></div>
-
-        <h3 style="margin-top:18px">Nhật ký gửi</h3>
-        <div class="tablewrap"><table id="t_txnglog">
-          <thead><tr><th>Thời gian</th><th>Dịch vụ</th><th>Đối tượng</th><th>Kết quả</th><th>Mã vết / Lỗi</th></tr></thead>
-          <tbody>${txngLog.map(l => `<tr>
-            <td class="muted">${fmt(l.created_at)}</td>
-            <td><code class="k">${esc(l.service)}</code></td>
-            <td class="muted">${esc(l.entity_type)}/${esc(l.entity_id)}</td>
-            <td>${badge(l.success ? "available" : "critical")}${l.success ? "OK" : "Lỗi"}</td>
-            <td class="muted" style="max-width:320px;white-space:normal">${esc(l.trace_code || l.error || "—")}</td>
-          </tr>`).join("") || '<tr><td colspan=5 class="muted">Chưa gửi lần nào.</td></tr>'}</tbody>
-        </table></div>
-        ` : `<div class="muted">Đăng nhập vai trò <code class="k">admin</code> để cấu hình/gửi thử.</div>`}
-      </div>
-    </div>
     <div id="intg-dbconn" style="display:${itgTab === "dbconn" ? "" : "none"}">
       <div class="panel"><h2>Kết nối CSDL SQL bên ngoài</h2>
         <div class="muted" style="margin-bottom:8px">Khai báo kết nối tới 1 CSDL SQL Server bên ngoài đã mở port — bước đầu để dùng làm nguồn tích hợp dữ liệu sau này. Mật khẩu lưu ở máy chủ, không hiển thị lại.</div>
@@ -12404,7 +12374,6 @@ VIEWS.integration = async function () {
     $("intg-import").style.display = t === "import" ? "" : "none";
     $("intg-dbconn").style.display = t === "dbconn" ? "" : "none";
     $("intg-scada").style.display = t === "scada" ? "" : "none";
-    $("intg-txng").style.display = t === "txng" ? "" : "none";
     if (t === "import" && window.ImportExplorer) window.ImportExplorer.open("intg-import");
   });
   if (itgTab === "import" && window.ImportExplorer) window.ImportExplorer.open("intg-import");
@@ -12621,37 +12590,6 @@ VIEWS.integration = async function () {
     });
     if (window.__scRetry) clearInterval(window.__scRetry);
     window.__scRetry = setInterval(scRetryTick, 15000);
-
-    $("tx_save").onclick = () => guard(async () => {
-      await PUT("/integration/txng/config", {
-        enabled: $("tx_enabled").checked,
-        client_id: $("tx_client_id").value.trim() || null,
-        client_secret: $("tx_client_secret").value || null,
-        sso_url: $("tx_sso_url").value.trim(),
-        api_base_url: $("tx_api_base_url").value.trim(),
-      });
-      toast("Đã lưu cấu hình Cổng TXNG Quốc gia"); render("integration");
-    });
-    $("tx_test").onclick = () => guard(async () => {
-      $("tx_test_result").textContent = "Đang kiểm tra kết nối...";
-      const r = await POST("/integration/txng/test-token");
-      $("tx_test_result").innerHTML = r.ok ? `<span style="color:var(--green)">✔ ${esc(r.message || "Lấy token thành công")}</span>` : `<span style="color:var(--red)">✘ ${esc(r.message || "Lỗi")}</span>`;
-    });
-    $("tx_send").onclick = () => guard(async () => {
-      let payload;
-      try { payload = JSON.parse($("tx_payload").value || "{}"); }
-      catch (e) { throw new Error("Payload JSON không hợp lệ."); }
-      $("tx_send_result").textContent = "Đang gửi...";
-      try {
-        const r = await POST(`/integration/txng/sync/${$("tx_svc").value}`, { entity_id: $("tx_entity_id").value.trim() || "test", payload });
-        toast("Đã gửi — xem Nhật ký gửi bên dưới");
-        render("integration");
-      } catch (e) {
-        // Không render() ở đây — thất bại sớm (VD chưa cấu hình) không tạo dòng log mới, render()
-        // sẽ vẽ lại panel và xoá mất thông báo lỗi này ngay lập tức (xem fix 2026-12-04).
-        $("tx_send_result").innerHTML = `<span style="color:var(--red)">✘ ${esc(e.message)}</span>`;
-      }
-    });
   }
 };
 
