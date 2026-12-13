@@ -704,6 +704,17 @@ def test_pack_lot_warns_then_allows_duplicate_lot_no_with_confirm(client, admin_
     assert confirmed.status_code == 201, confirmed.text
     assert confirmed.json()["lot_no"] == dup_lot_no
 
+    # Lần thứ 3: số lô bia giờ đã có 2 lô TP -> vẫn phải CẢNH BÁO (409) + cho tạo khi xác nhận,
+    # KHÔNG được 500 MultipleResultsFound (prod 2026-12-13, số lô 1913).
+    third = client.post("/api/batch-pack-lots", headers=admin_h, json={
+        "from_bbt": to_bbt, "qty": 500, "pack_lot_code": "PKG-PKWMS-DUPLOT2C", "lot_no": dup_lot_no,
+        "finished_product_id": fp_id, "line": "CL01"})
+    assert third.status_code == 409, third.text
+    third_ok = client.post("/api/batch-pack-lots", headers=admin_h, json={
+        "from_bbt": to_bbt, "qty": 500, "pack_lot_code": "PKG-PKWMS-DUPLOT2C", "lot_no": dup_lot_no,
+        "finished_product_id": fp_id, "line": "CL01", "confirm_duplicate_lot_no": True})
+    assert third_ok.status_code == 201, third_ok.text
+
     ok = client.post("/api/batch-pack-lots", headers=admin_h, json={
         "from_bbt": to_bbt, "qty": 500, "pack_lot_code": "PKG-PKWMS-DUPLOT3", "lot_no": dup_lot_no + "-B",
         "finished_product_id": fp_id, "line": "CL01"})

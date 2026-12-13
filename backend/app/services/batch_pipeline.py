@@ -2110,8 +2110,12 @@ def split_filter_lot_to_pack_lot(db: Session, filter_lot_id: str, payload: dict,
     # confirm_beer_type_mismatch ở create_filter_order (hỏi 1 lần, có thể hủy, không âm thầm tạo
     # trùng). Trước 2026-10-01 đây là UniqueConstraint DB thật (uq_batch_pack_lot_year_lotno) —
     # xem docstring BatchPackLot.
+    # .first() chứ KHÔNG scalar_one_or_none(): từ khi cho phép trùng (2026-10-01) một số lô bia
+    # có thể đã có ≥2 lô TP → scalar_one_or_none() ném MultipleResultsFound = HTTP 500 (prod
+    # 2026-12-13, số lô 1913).
     dup = db.execute(select(BatchPackLot).where(BatchPackLot.lot_no == lot_no,
-                  BatchPackLot.pack_lot_year == pack_lot_year)).scalar_one_or_none()
+                  BatchPackLot.pack_lot_year == pack_lot_year)
+                  .order_by(BatchPackLot.created_at)).scalars().first()
     if dup and not payload.get("confirm_duplicate_lot_no"):
         raise DomainError(
             f"Số lô bia '{lot_no}' đã dùng cho lô thành phẩm '{dup.pack_lot_code}' trong năm "
