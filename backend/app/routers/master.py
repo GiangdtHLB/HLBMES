@@ -186,6 +186,12 @@ def create_factory_location(payload: FactoryLocationIn, db: Session = Depends(ge
     require_perm(user, "master.manage")
     if db.execute(select(FactoryLocation).where(FactoryLocation.code == payload.code)).scalar_one_or_none():
         raise PermissionError_(f"Mã nhà máy '{payload.code}' đã tồn tại.")
+    if payload.site_code:
+        from .. import site_registry
+        if payload.site_code == (user.site_id or site_registry.default_site_code()):
+            raise DomainError("Không thể kết nối tới chính nhà máy đang đứng.")
+        if not site_registry.get_site(payload.site_code):
+            raise DomainError(f"Nhà máy '{payload.site_code}' không tồn tại trong site_registry.")
     fl = FactoryLocation(factory_id=new_id(), **payload.model_dump())
     db.add(fl)
     record_audit(db, entity_type="factory_location", entity_id=fl.factory_id, action="create",
@@ -202,12 +208,19 @@ def update_factory_location(factory_id: str, payload: FactoryLocationIn, db: Ses
     fl = db.get(FactoryLocation, factory_id)
     if not fl:
         raise NotFoundError("Nhà máy không tồn tại.")
+    if payload.site_code:
+        from .. import site_registry
+        if payload.site_code == (user.site_id or site_registry.default_site_code()):
+            raise DomainError("Không thể kết nối tới chính nhà máy đang đứng.")
+        if not site_registry.get_site(payload.site_code):
+            raise DomainError(f"Nhà máy '{payload.site_code}' không tồn tại trong site_registry.")
     before = {"code": fl.code, "name": fl.name}
     fl.code = payload.code
     fl.name = payload.name
     fl.address = payload.address
     fl.contact = payload.contact
     fl.active = payload.active
+    fl.site_code = payload.site_code
     record_audit(db, entity_type="factory_location", entity_id=fl.factory_id, action="update",
                  actor=user, before=before, after=payload.model_dump())
     db.commit()

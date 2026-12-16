@@ -40,6 +40,14 @@ def trace_forward(code: str = Query(default=None), node_type: str = Query(defaul
     return genealogy.trace_forward(db, nt, nid)
 
 
+@router.get("/pack-lots-by-date")
+def pack_lots_by_date(date_from: str = Query(...), date_to: str = Query(...),
+                      db: Session = Depends(get_db)):
+    """Liệt kê Lô thành phẩm (pack_date trong khoảng) để chọn vào Truy ngược/Truy xuôi thay vì
+    phải gõ sẵn mã lô (màn Truy xuất)."""
+    return genealogy.list_pack_lots_by_date(db, date_from, date_to)
+
+
 @router.get("/recall")
 def recall(code: str = Query(default=None), node_type: str = Query(default=None),
            node_id: str = Query(default=None), db: Session = Depends(get_db)):

@@ -809,6 +809,46 @@ async function renderCompanyOverviewTab() {
       ${CH.groupedN(MONTH_CHART_CATEGORIES, series, { height: 150, fullNumbers: true })}
     </div>`;
   };
+  // Tỷ lệ % LÔ đạt QC lần đầu (First-Pass Quality Rate) theo công đoạn — CÙNG CẤU TRÚC
+  // qc_fail_by_stage_* (4 công đoạn, by_month/nam) nên mirror ĐÚNG stageMonthChart, chỉ đổi
+  // nguồn field + tiêu đề (yêu cầu người dùng 2026-12-13, mục 3).
+  const firstPassStageChart = (s) => {
+    if (!s.ok) return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>🎯 ${esc(s.label)}</h2><div class="muted">Chưa xem được: ${esc(s.error)}</div></div>`;
+    const series = QC_FAIL_STAGE_ORDER.map(([k, label], i) => ({
+      label, color: STAGE_CHART_COLORS[i],
+      values: s.first_pass_by_month.map(m => m[k] || 0).concat([s.first_pass_nam[k] || 0]),
+    }));
+    return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>🎯 ${esc(s.label)} — % đạt QC lần đầu theo công đoạn</h2>
+      ${CH.groupedN(MONTH_CHART_CATEGORIES, series, { height: 150, fullNumbers: true, unit: "%" })}
+    </div>`;
+  };
+  // Hao hụt lũy kế NĂM qua từng công đoạn (Nấu → Lên men → Lọc → Chiết) — hiển thị SỐ (phễu 4
+  // ô + % hao giữa 2 ô liền kề), không vẽ biểu đồ cột vì đây là 1 CHUỖI tỉ lệ nối tiếp (không
+  // phải 12 tháng độc lập để so sánh cạnh nhau) — mirror cách "số thôi" người dùng đã chọn cho
+  // Tank/Lít lên men/Cảnh báo (yêu cầu người dùng 2026-12-13, mục 2).
+  const lossFunnelCard = (s) => {
+    if (!s.ok) return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>🧪 ${esc(s.label)}</h2><div class="muted">Chưa xem được: ${esc(s.error)}</div></div>`;
+    const d = s.stage_loss_nam;
+    const stages = [
+      ["Dịch nấu", d.wort_l, null],
+      ["Vào tank lên men", d.tank_in_l, d.hao_hut_len_men_pct],
+      ["Ra lọc", d.filter_out_l, d.hao_hut_loc_pct],
+      ["Thành phẩm", d.pack_l, d.hao_hut_chiet_pct],
+    ];
+    const tiles = stages.map(([label, val, pct]) => `<div style="min-width:120px">
+        <div class="muted" style="font-size:12px">${esc(label)}</div>
+        <div style="font-size:18px;font-weight:700">${(val || 0).toLocaleString("vi-VN", { maximumFractionDigits: 0 })} <span style="font-size:11px;font-weight:400" class="muted">lít</span></div>
+        ${pct != null ? `<div style="font-size:12px;color:var(--red,#e74c3c)">hao ${pct}%</div>` : ""}
+      </div>`).join('<div style="align-self:center;color:var(--muted);font-size:16px;padding:0 2px">→</div>');
+    return `<div class="panel" style="flex:1;min-width:420px;margin-bottom:0">
+      <h2>🧪 ${esc(s.label)} — Hao hụt qua từng công đoạn (lũy kế năm)</h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${tiles}</div>
+      ${d.hao_hut_tong_pct != null ? `<div class="muted" style="font-size:12px;margin-top:10px">Hao hụt tổng (Dịch nấu → Thành phẩm): <b>${d.hao_hut_tong_pct}%</b></div>` : ""}
+    </div>`;
+  };
   // Toàn bộ khối biểu đồ KPI (dùng chung cho "Tổng hợp" và "Xem nhanh") — chỉ khác danh sách
   // site truyền vào (nhiều site hoặc đúng 1 site). Mỗi nhóm là 1 HÀNG panel riêng (dashGroup),
   // không trộn nhiều cỡ panel khác nhau vào cùng 1 hàng.
@@ -821,6 +861,11 @@ async function renderCompanyOverviewTab() {
       + numberCard("🍺", "Lít lên men", ["Đủ ngày", "Chưa đủ ngày"], ["ferment_du_ngay_hl", "ferment_chua_du_hl"], sitesForChart, "lít")
       + numberCard("🚨", "Cảnh báo", ["QC fail", "Hold/Release", "Deviation", "Chưa duyệt"],
         ["qc_fail_count", "hold_count", "deviation_count", "chua_duyet_count"], sitesForChart))}
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Hiệu suất thu hồi dịch nấu — Brewhouse Yield (theo tháng, cột cuối là lũy kế năm)</h3>
+    ${dashRow(monthlyChartCard("🌾", "Hiệu suất thu hồi (actual/planned)", "brewhouse_yield_by_month", "brewhouse_yield_nam", sitesForChart, "%"))}
+    <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Hao hụt qua từng công đoạn &middot; Tỷ lệ đạt QC lần đầu theo công đoạn</h3>
+    ${sitesForChart.map(s => dashRow(lossFunnelCard(s))).join("")}
+    ${sitesForChart.map(s => dashRow(firstPassStageChart(s))).join("")}
     <h3 style="color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px;margin:18px 2px 10px">Số chỉ tiêu QC FAIL theo công đoạn (theo tháng, cột cuối là lũy kế năm)</h3>
     ${sitesForChart.map(s => dashRow(stageMonthChart(s))).join("")}`;
   const fillingGroupTitle = COMBINED_PREVIEW_SITE ? "Sản lượng chiết" : "Sản lượng chiết (mỗi nhà máy 1 đơn vị riêng)";
@@ -3554,6 +3599,7 @@ async function showBatchTank(tankId, allBatches) {
         <td>${_flDayInput("do_s", "num", r.do_s, d, null, lk)}</td>
         <td>${_flDayInput("mat_do_tb", "num", r.mat_do_tb, d, null, lk)}</td>
         <td>${_flDayInput("ap_suat_bar", "num", r.ap_suat_bar, d, null, lk)}</td>
+        <td>${_flDayInput("ph", "num", r.ph, d, null, lk)}</td>
         <td class="muted" style="font-size:12px;white-space:nowrap">${_flAuditText(r.measured_by, r.measured_at)}</td>
         <td style="white-space:nowrap">
           <button class="btn sm" data-saveday="${d}">Lưu</button>
@@ -3564,13 +3610,14 @@ async function showBatchTank(tankId, allBatches) {
         <td>${r.do_s ?? "—"}</td>
         <td>${r.mat_do_tb ?? "—"}</td>
         <td>${r.ap_suat_bar ?? "—"}</td>
+        <td>${r.ph ?? "—"}</td>
         <td class="muted" style="font-size:12px;white-space:nowrap">${_flAuditText(r.measured_by, r.measured_at)}</td>
         <td style="white-space:nowrap">${lk ? "" : `<button class="btn sm sec" data-editday="${d}">Sửa</button>
           <button class="btn sm sec" data-delday="${d}">Xóa</button>`}</td>`;
       return `<tr>${cells}</tr>`;
     }).join("");
     $("bt_daily_wrap").innerHTML = `<div class="tablewrap"><table class="bf-mini">
-      <thead><tr><th>Ngày giờ</th><th>Nhiệt độ, °C</th><th>°P</th><th>Mật độ tb, 10⁶/ml</th><th>Áp suất, bar</th><th>Người ghi</th><th></th></tr></thead>
+      <thead><tr><th>Ngày giờ</th><th>Nhiệt độ, °C</th><th>°P</th><th>Mật độ tb, 10⁶/ml</th><th>Áp suất, bar</th><th>pH</th><th>Người ghi</th><th></th></tr></thead>
       <tbody>${rowsHtml}</tbody></table></div>
       <button class="btn sm sec" id="bt_addday" style="margin-top:6px" ${lkDis}>+ Thêm ngày</button>`;
     document.querySelectorAll("#bt_daily_wrap .fl-daily-cell").forEach(el => {
@@ -6383,6 +6430,16 @@ VIEWS.trace = async function () {
       </div>
       <div class="muted">Truy ngược: thành phẩm → nguyên liệu. Truy xuôi xuất/Recall: nguyên liệu → các lô bị ảnh hưởng, đi tới tận nơi xuất (pallet/xuất kho). Hồ sơ điện tử: toàn bộ NVL→Nấu→Lên men→Lọc→Chiết của 1 lô trong 1 màn hình.</div>
     </div>
+    <div class="panel">
+      <h2>Tìm Lô thành phẩm theo ngày chiết</h2>
+      <div class="muted" style="margin-bottom:6px">Không nhớ mã lô? Chọn 1 ngày (hoặc khoảng ngày), xem lô nào đã chiết trong khoảng đó, bấm vào lô để Truy ngược.</div>
+      <div class="row">
+        <div class="field"><label>Từ ngày</label><input id="t_date_from" type="date" value="${toISODateLocal(new Date())}"/></div>
+        <div class="field"><label>Đến ngày</label><input id="t_date_to" type="date" value="${toISODateLocal(new Date())}"/></div>
+        <button class="btn sec" id="t_date_go" style="align-self:flex-end">Xem</button>
+      </div>
+      <div id="t_date_out"></div>
+    </div>
     <div class="panel" id="t_out"><div class="muted">Nhập mã và chọn hướng truy xuất.</div></div>
     <div id="t_record"></div>`;
   const code = () => $("t_code").value.trim();
@@ -6424,6 +6481,25 @@ VIEWS.trace = async function () {
   };
   $("t_back").onclick = () => { setActiveTraceBtn("t_back"); $("t_record").innerHTML = "";
     return traceGuard("backward", (d) => renderTree(d, "Truy ngược")); };
+  $("t_date_go").onclick = () => guard(async () => {
+    const from = $("t_date_from").value, to = $("t_date_to").value;
+    if (!from || !to) throw new Error("Chọn đủ Từ ngày và Đến ngày.");
+    const rows = await GET(`/trace/pack-lots-by-date?date_from=${from}&date_to=${to}`);
+    $("t_date_out").innerHTML = `<div class="muted" style="margin:6px 0">${rows.length} lô chiết trong khoảng đã chọn.</div>
+      <div class="tablewrap"><table><thead><tr><th>Ngày chiết</th><th>Mã lô</th><th>Sản phẩm</th><th>Dây chuyền</th><th>SL (lít)</th><th></th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td class="muted">${fmt(r.pack_date)}</td>
+        <td><code class="k">${esc(r.pack_lot_code)}</code></td>
+        <td>${esc(r.finished_product_name || "—")}</td>
+        <td class="muted">${esc(r.line || "—")}</td>
+        <td>${r.qty}</td>
+        <td><button class="btn sm" data-tdatepick="${esc(r.pack_lot_code)}">Xem</button></td></tr>`).join("") ||
+        `<tr><td colspan=6 class="muted">Không có lô nào chiết trong khoảng đã chọn.</td></tr>`}</tbody></table></div>`;
+    $("t_date_out").querySelectorAll("[data-tdatepick]").forEach(b => b.onclick = () => {
+      $("t_code").value = b.dataset.tdatepick;
+      $("t_back").click();
+    });
+  });
   $("t_fwd").onclick = () => { setActiveTraceBtn("t_fwd"); $("t_record").innerHTML = "";
     return traceGuard("forward", (d) => renderTree(d, "Truy xuôi xuất")); };
   $("t_recall").onclick = () => { setActiveTraceBtn("t_recall"); $("t_record").innerHTML = "";
@@ -6917,7 +6993,7 @@ function openMaterialLotsModal(matLabel, lots) {
 // asOfLotsByDate — audit hiệu năng 2026-12-02: các tab khác (Xuất sang ngang/Xuất tự do/Điều
 // chuyển/Hoàn trả NCC/Nhập kho/Nhập tồn đầu) bị trả giá oan cho việc tính toán chúng không cần).
 async function loadGiaoData(needAsOf = false) {
-  const [lotsAvail, mats, allLots, allRequestsFull, freeIssues, pxRequests, factoryLocationsGiao, factoryTransfers, supplierReturns, suppliers, receiptsRaw, sangNgangRequests, qcReqIdsGiao, matLocsGiao, kcpxRequests] = await Promise.all([
+  const [lotsAvail, mats, allLots, allRequestsFull, freeIssues, pxRequests, factoryLocationsGiao, factoryTransfers, supplierReturns, suppliers, receiptsRaw, sangNgangRequests, qcReqIdsGiao, matLocsGiao, kcpxRequests, incomingTransfersGiao] = await Promise.all([
     // "Xuất tự do"/"Hoàn trả NCC" (dùng lotsAvail) chỉ thao tác lô Kho công ty — lọc hẳn
     // location="Kho công ty" (xem comment module ở trên). "allLots" thì KHÔNG lọc theo kho vì
     // còn dùng chung cho workshopLotOpts (lô Kho phân xưởng, bên dưới) — chỉ nâng limit lên mức
@@ -6934,6 +7010,7 @@ async function loadGiaoData(needAsOf = false) {
     GET("/warehouse/sang-ngang"), GET("/materials/qc-required"),
     GET("/warehouse/locations").catch(() => []),
     GET("/warehouse/transfer-kcpx-requests").catch(() => []),
+    GET("/warehouse/incoming-transfers").catch(() => []),
   ]);
   // "Nhập kho" (mục Kho công ty) chỉ hiện lượt nhập vào ĐÚNG Kho công ty — trước đây lấy nguyên
   // "/warehouse/movements?movement_type=receipt" không lọc kho, lẫn cả "Nhập tồn đầu (kho phân
@@ -6993,6 +7070,9 @@ async function loadGiaoData(needAsOf = false) {
   const pxDone = pxRequests.filter(r => r.status !== "pending").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   const kcpxPending = kcpxRequests.filter(r => r.status === "pending").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   const kcpxDone = kcpxRequests.filter(r => r.status !== "pending").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const incomingPending = incomingTransfersGiao.filter(r => r.status === "pending").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const incomingDone = incomingTransfersGiao.filter(r => r.status !== "pending").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+  const canReceiveIncoming = _hasPerm("warehouse.receive");
   // Đánh dấu lô CŨ NHẤT (FIFO) của MỖI vật tư trong danh sách gộp nhiều vật tư (dùng cho Điều
   // chuyển) — danh sách đã sắp tăng dần theo ngày nhập nên lô XUẤT HIỆN ĐẦU TIÊN của 1 vật tư
   // chính là lô FIFO của vật tư đó, chỉ cần nhớ đã thấy vật tư nào rồi (yêu cầu người dùng
@@ -7065,7 +7145,7 @@ async function loadGiaoData(needAsOf = false) {
     supplierByIdGiao, supplierItemsGiao, pending, canFulfillGiao, isAdminGiao, canApproveTransferPx,
     canTransferToFactory, canApproveFactory, factoryByIdGiao, activeFactoryOpts, qcReqSetGiao, sngPending, sngDone,
     canCreateSangNgang, pxPending, pxDone, workshopLotOpts, companyLotOptsGiao, canEditReceipt, receiptRows,
-    kcpxRequests, kcpxPending, kcpxDone };
+    kcpxRequests, kcpxPending, kcpxDone, incomingPending, incomingDone, canReceiveIncoming };
 }
 // ---- BC nhập-xuất-tồn — dùng chung cho tab "bc" ở cả Kho công ty và Kho phân xưởng, thêm
 // chế độ xem "Theo lô" (mirror "Theo mã vật tư" đã có) + lọc theo 1 kho hoặc "Cả 2 kho" (yêu
@@ -7363,7 +7443,7 @@ VIEWS.warehouse_kc = async function () {
         ${movementHistoryBlockHtml("tu_do")}
       </div>`;
   } else if (sec === "dc") {
-    const { pxPending, pxDone, matByIdGiao, lotByIdGiao, canApproveTransferPx, isAdminGiao, companyLotOptsGiao, activeFactoryOpts, canTransferToFactory, kcpxPending, kcpxDone, qcReqSetGiao } = await loadGiaoData();
+    const { pxPending, pxDone, matByIdGiao, lotByIdGiao, canApproveTransferPx, isAdminGiao, companyLotOptsGiao, activeFactoryOpts, canTransferToFactory, kcpxPending, kcpxDone, qcReqSetGiao, incomingPending, incomingDone, canReceiveIncoming, matLocOptsGiao } = await loadGiaoData();
     body = `<div class="split">
       <div class="panel"><h2>Đề nghị điều chuyển Phân xưởng → Công ty <span class="muted">(${pxPending.length} đang chờ duyệt)</span></h2>
         <div class="muted" style="margin-bottom:6px">Thủ kho phân xưởng gửi đề nghị (tab Kho phân xưởng → Điều chuyển) — chưa
@@ -7395,6 +7475,23 @@ VIEWS.warehouse_kc = async function () {
           <button class="btn sec" id="dcnm_do" style="align-self:flex-end">Điều chuyển</button></div>`
           : '<div class="muted">Bạn không có quyền điều chuyển sang nhà máy khác.</div>'}
         ${movementHistoryBlockHtml("dieu_chuyen_nha_may")}
+      </div>
+
+      <div class="panel"><h2>Chờ nhận điều chuyển từ nhà máy khác <span class="muted">(${incomingPending.length} đang chờ)</span></h2>
+        <div class="muted" style="margin-bottom:6px">Tự tạo khi 1 nhà máy khác (cùng hệ MES) bấm "Điều chuyển sang nhà máy khác" chọn đích là nhà
+          máy này. "Nhận kho" sẽ tạo 1 lô NVL mới (mã lô riêng) — nếu vật tư cần kiểm tra, lô vào "CHỜ DUYỆT QC" như nhập kho nhà cung cấp
+          bình thường, chỉ chính thức về kho sau khi KCS khai chỉ tiêu + duyệt.</div>
+        <div class="tablewrap"><table id="t_incoming_pending">
+          <thead><tr><th>Từ nhà máy</th><th>Ngày điều chuyển</th><th>Lô nguồn</th><th>Vật tư</th><th>SL</th><th>Lý do</th>${canReceiveIncoming ? "<th></th>" : ""}</tr></thead>
+          <tbody>${incomingPending.map(r => incomingTransferRowHtml(r, matByIdGiao, canReceiveIncoming)).join("") ||
+            `<tr><td colspan="${canReceiveIncoming ? 7 : 6}" class="muted">Không có dòng nào đang chờ nhận.</td></tr>`}</tbody>
+        </table></div>
+        <h4 style="margin-top:14px">Lịch sử đã xử lý <span class="muted">(${incomingDone.length})</span></h4>
+        <div class="tablewrap"><table id="t_incoming_done">
+          <thead><tr><th>Từ nhà máy</th><th>Ngày điều chuyển</th><th>Lô nguồn</th><th>Vật tư</th><th>SL</th><th>Trạng thái</th><th>Ghi chú</th></tr></thead>
+          <tbody>${incomingDone.map(r => incomingTransferHistoryRowHtml(r, matByIdGiao)).join("") ||
+            `<tr><td colspan=7 class="muted">Chưa có dòng nào đã xử lý.</td></tr>`}</tbody>
+        </table></div>
       </div>
 
       <div class="panel"><h2>Điều chuyển Công ty → Phân xưởng <span class="muted">(${kcpxPending.length} đang chờ Phân xưởng duyệt)</span></h2>
@@ -7797,6 +7894,8 @@ VIEWS.warehouse_kc = async function () {
     wirePaginate("t_pxdone", 10);
     wirePaginate("t_kcpx_pending", 10);
     wirePaginate("t_kcpx_done", 10);
+    wirePaginate("t_incoming_pending", 10);
+    wirePaginate("t_incoming_done", 10);
     document.querySelectorAll("[data-pxapprove]").forEach(b => b.onclick = () => guard(async () => {
       if (!confirm("Duyệt đề nghị điều chuyển này? Lô sẽ thật sự chuyển về Kho công ty ngay.")) return;
       await POST(`/warehouse/transfer-px-requests/${b.dataset.pxapprove}/approve`, {});
@@ -7836,6 +7935,21 @@ VIEWS.warehouse_kc = async function () {
       if (!confirm("Xóa đề nghị điều chuyển này?")) return;
       await DELETE(`/warehouse/transfer-kcpx-requests/${b.dataset.kcpxdcdel}`);
       toast("Đã xóa đề nghị điều chuyển"); render("warehouse_kc");
+    }));
+    document.querySelectorAll("[data-increcv]").forEach(b => b.onclick = () => {
+      modal(`<h3>Nhận kho điều chuyển</h3>
+        <div class="field"><label>Vị trí cất</label><select id="inc_loc">${matLocOptsGiao}</select></div>
+        <button class="btn" id="inc_recv_save" style="margin-top:12px">Nhận kho</button>`);
+      $("inc_recv_save").onclick = () => guard(async () => {
+        await POST(`/warehouse/incoming-transfers/${b.dataset.increcv}/receive`, { location_id: $("inc_loc").value || null });
+        closeModal(); toast("Đã nhận kho — lô mới đã tạo"); render("warehouse_kc");
+      });
+    });
+    document.querySelectorAll("[data-increj]").forEach(b => b.onclick = () => guard(async () => {
+      const reason = prompt("Lý do từ chối (bắt buộc):");
+      if (!reason || !reason.trim()) throw new Error("Phải nhập lý do từ chối.");
+      await POST(`/warehouse/incoming-transfers/${b.dataset.increj}/reject`, { reason: reason.trim() });
+      toast("Đã từ chối — nhà máy nguồn cần tự Hoàn tác giao dịch"); render("warehouse_kc");
     }));
     Object.keys(WH_HIST_VISIBLE).forEach(wireMovementHistoryBlock);
   }
@@ -8617,6 +8731,36 @@ function transferPxRequestHistoryRowHtml(r, matById, lotById, isAdmin) {
     <td>${badge(r.status)}</td>
     <td class="muted">${esc(processedBy || "")}</td>
     ${actionCell}</tr>`;
+}
+
+// ---- Chờ nhận điều chuyển từ nhà máy khác (chiều NHẬN, bên CSDL đích) ----
+function incomingTransferRowHtml(r, matById, canReceive) {
+  const mat = r.material_id ? matById[r.material_id] : null;
+  return `<tr>
+    <td class="muted">${esc(r.source_site_label)}</td>
+    <td class="muted">${fmt(r.transferred_at)}</td>
+    <td><code class="k">${esc(r.source_lot_code)}</code></td>
+    <td>${mat ? `<code class="k">${esc(mat.code)}</code> ${esc(mat.name)}` : esc(r.material_code)}</td>
+    <td>${r.quantity} ${esc(r.uom)}</td>
+    <td class="muted">${esc(r.reason || "")}</td>
+    ${canReceive ? `<td style="white-space:nowrap">
+      <button class="btn sm" data-increcv="${esc(r.transfer_id)}">Nhận kho</button>
+      <button class="btn sm sec" data-increj="${esc(r.transfer_id)}" style="color:var(--red)">Từ chối</button></td>` : "<td></td>"}</tr>`;
+}
+
+function incomingTransferHistoryRowHtml(r, matById) {
+  const mat = r.material_id ? matById[r.material_id] : null;
+  const detail = r.status === "received" ? r.received_by
+    : r.status === "rejected" ? `${r.decided_by || ""}${r.reject_reason ? ` — ${r.reject_reason}` : ""}`
+    : r.decided_by || "";
+  return `<tr>
+    <td class="muted">${esc(r.source_site_label)}</td>
+    <td class="muted">${fmt(r.transferred_at)}</td>
+    <td><code class="k">${esc(r.source_lot_code)}</code></td>
+    <td>${mat ? `<code class="k">${esc(mat.code)}</code> ${esc(mat.name)}` : esc(r.material_code)}</td>
+    <td>${r.quantity} ${esc(r.uom)}</td>
+    <td>${badge(r.status)}</td>
+    <td class="muted">${esc(detail)}</td></tr>`;
 }
 
 // ---- Xuất sang ngang: hàng cập Kho công ty nhưng đích thực sự là Kho phân xưởng ----
@@ -14099,6 +14243,14 @@ function wireFpCheckboxSearch(idPrefix) {
 function checkedFpIds(idPrefix) {
   return [...document.querySelectorAll(`.${idPrefix}-chk:checked`)].map(c => c.value);
 }
+// Dropdown "Nhà máy kết nối" (FactoryLocation.site_code) — để trống = nhà máy ngoài hệ thống
+// (hành vi cũ, chỉ xuất kho gắn nhãn); chọn 1 site_registry code = điều chuyển tự tạo dòng
+// "chờ nhận" thật bên CSDL đó (xem services/warehouse.py::transfer_to_factory).
+function factorySiteOpts(sites, selected) {
+  const opts = (sites || []).map(s =>
+    `<option value="${esc(s.key)}" ${s.key === selected ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+  return `<option value="">— Không kết nối (nhà máy ngoài hệ thống) —</option>${opts}`;
+}
 VIEWS.master = async function () {
   const [products, finishedProducts, materials, plines, qcParams, qcGroups, stageGroups, beerTypes, suppliers, materialGroups, opsSettings, unitTypes, materialAltGroups, factoryLocations, materialLocations, scopeCatalog, processParams, processParamGroups, processPhases, packingSpecs] = await Promise.all([
     GET("/products"), GET("/finished-products").catch(() => []), GET("/materials"), GET("/lines").catch(() => []),
@@ -14324,27 +14476,31 @@ VIEWS.master = async function () {
       </div>
 
       <div class="panel" ${mi("nhamaykhac")}><h2>🏭 Nhà máy khác <span class="muted">(${factoryLocations.length})</span></h2>
-        <div class="muted" style="margin-bottom:6px">Danh mục nhà máy đích — chọn khi Điều chuyển Kho công ty → Nhà máy khác (tab Kho công ty → Điều chuyển).</div>
+        <div class="muted" style="margin-bottom:6px">Danh mục nhà máy đích — chọn khi Điều chuyển Kho công ty → Nhà máy khác (tab Kho công ty → Điều chuyển).
+          Nếu nhà máy đích <b>cũng chạy chính hệ MES này</b> (CSDL riêng), chọn đúng "Nhà máy kết nối" bên dưới — điều chuyển sẽ tự
+          tạo dòng "chờ nhận" thật bên đó (Thủ kho/KCS tự xử lý), thay vì chỉ xuất kho gắn nhãn. Để trống nếu là nhà máy ngoài hệ thống.</div>
         ${noPerm}
         ${canManage ? `<div class="row">
           <div class="field"><label>Mã</label><input id="fl_code" placeholder="NM-01"/></div>
           <div class="field"><label>Tên</label><input id="fl_name" placeholder="Nhà máy ..."/></div>
           <div class="field"><label>Địa chỉ</label><input id="fl_address" placeholder="(tuỳ chọn)"/></div>
           <div class="field"><label>Liên hệ</label><input id="fl_contact" placeholder="(tuỳ chọn)"/></div>
+          <div class="field"><label>Nhà máy kết nối</label><select id="fl_site">${factorySiteOpts(scopeCatalog.sites)}</select></div>
           <button class="btn" id="fl_add" style="align-self:flex-end">+ Tạo nhà máy</button>
         </div>` : ""}
         <input class="searchbox" data-tbl="t_factorylocs" placeholder="Tìm mã/tên nhà máy..." style="margin-top:10px"/>
         <div class="tablewrap" style="margin-top:6px"><table id="t_factorylocs">
-          <thead><tr><th>Mã</th><th>Tên</th><th>Địa chỉ</th><th>Liên hệ</th><th>Trạng thái</th>${canManage ? "<th></th>" : ""}</tr></thead>
+          <thead><tr><th>Mã</th><th>Tên</th><th>Địa chỉ</th><th>Liên hệ</th><th>Nhà máy kết nối</th><th>Trạng thái</th>${canManage ? "<th></th>" : ""}</tr></thead>
           <tbody>${factoryLocations.map(fl => `<tr>
             <td><code class="k">${esc(fl.code)}</code></td><td>${esc(fl.name)}</td>
             <td class="muted">${esc(fl.address || "—")}</td><td class="muted">${esc(fl.contact || "—")}</td>
+            <td class="muted">${fl.site_code ? esc((scopeCatalog.sites.find(s => s.key === fl.site_code) || {}).label || fl.site_code) : "—"}</td>
             <td>${fl.active ? '<span style="color:var(--green)">Đang dùng</span>' : '<span class="muted">Đã ẩn</span>'}</td>
             ${canManage ? `<td style="white-space:nowrap">
               <button class="btn sm sec" data-efl="${esc(fl.factory_id)}">Sửa</button>
               <button class="btn sm sec" data-efldel="${esc(fl.factory_id)}">Xóa</button>
             </td>` : ""}</tr>`).join("") ||
-            `<tr><td colspan="${canManage ? 6 : 5}" class="muted">Chưa có nhà máy nào.</td></tr>`}</tbody>
+            `<tr><td colspan="${canManage ? 7 : 6}" class="muted">Chưa có nhà máy nào.</td></tr>`}</tbody>
         </table></div>
       </div>
 
@@ -14936,7 +15092,8 @@ VIEWS.master = async function () {
     }));
     if ($("fl_add")) $("fl_add").onclick = () => guard(async () => {
       await POST("/factory-locations", { code: $("fl_code").value.trim(), name: $("fl_name").value.trim(),
-        address: $("fl_address").value.trim() || null, contact: $("fl_contact").value.trim() || null });
+        address: $("fl_address").value.trim() || null, contact: $("fl_contact").value.trim() || null,
+        site_code: $("fl_site").value || null });
       toast("Đã tạo nhà máy"); render("master");
     });
     document.querySelectorAll("[data-efl]").forEach(b => b.onclick = () => {
@@ -14946,12 +15103,13 @@ VIEWS.master = async function () {
         <div class="field" style="margin-top:8px"><label>Tên</label><input id="efl_name" value="${esc(fl.name)}"/></div>
         <div class="field" style="margin-top:8px"><label>Địa chỉ</label><input id="efl_address" value="${esc(fl.address || "")}"/></div>
         <div class="field" style="margin-top:8px"><label>Liên hệ</label><input id="efl_contact" value="${esc(fl.contact || "")}"/></div>
+        <div class="field" style="margin-top:8px"><label>Nhà máy kết nối</label><select id="efl_site">${factorySiteOpts(scopeCatalog.sites, fl.site_code)}</select></div>
         <div class="field" style="margin-top:8px"><label><input type="checkbox" id="efl_active" ${fl.active ? "checked" : ""}/> Đang dùng (hiện trong danh sách chọn khi điều chuyển)</label></div>
         <button class="btn" id="efl_save" style="margin-top:12px">Lưu</button>`);
       $("efl_save").onclick = () => guard(async () => {
         await PUT(`/factory-locations/${fl.factory_id}`, { code: $("efl_code").value.trim(), name: $("efl_name").value.trim(),
           address: $("efl_address").value.trim() || null, contact: $("efl_contact").value.trim() || null,
-          active: $("efl_active").checked });
+          active: $("efl_active").checked, site_code: $("efl_site").value || null });
         closeModal(); toast("Đã cập nhật"); render("master");
       });
     });

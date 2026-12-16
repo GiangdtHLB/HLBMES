@@ -497,7 +497,7 @@ def _tank_fermentation_log_display(db: Session, tank_id: str) -> dict:
         "daily_readings": [{
             "day_no": r.day_no, "reading_date": r.reading_date,
             "nhiet_do_c": r.nhiet_do_c, "do_s": r.do_s, "mat_do_tb": r.mat_do_tb,
-            "ap_suat_bar": r.ap_suat_bar,
+            "ap_suat_bar": r.ap_suat_bar, "ph": r.ph,
             "measured_by": r.measured_by, "measured_at": r.measured_at.isoformat() if r.measured_at else None,
             "kcs": r.kcs, "kcs_by": r.kcs_by, "kcs_at": r.kcs_at.isoformat() if r.kcs_at else None,
             "truc_ca": r.truc_ca, "truc_ca_by": r.truc_ca_by,

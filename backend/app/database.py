@@ -180,3 +180,52 @@ def init_db(force: bool = False) -> None:
         url = str(entry.engine.url)
         if force or AUTO_CREATE or url.startswith("sqlite"):
             Base.metadata.create_all(bind=entry.engine)
+
+    _ensure_cross_site_factory_locations()
+
+
+def _ensure_cross_site_factory_locations() -> None:
+    """Khi đa nhà máy (MES_SITES), mỗi nhà máy phải tự thấy (các) nhà máy KIA sẵn trong danh
+    mục "Nhà máy khác" — không bắt Admin tự tạo tay mỗi bên (yêu cầu người dùng 2026-12-13:
+    "nhà máy mặc định phải là nhà máy đông mai, còn bên nhà máy đông mai thì là nhà máy Hạ
+    Long"). Chạy mỗi lần khởi động app, idempotent:
+
+    - Đã có 1 dòng factory_location với đúng site_code của nhà máy kia → bỏ qua (đã liên kết).
+    - Chưa có, nhưng có 1 dòng CŨ cùng tên (không phân biệt hoa/thường) và site_code còn trống
+      → chỉ gắn thêm site_code vào dòng đó (giữ nguyên code/địa chỉ/liên hệ Admin đã tự nhập),
+      ví dụ dòng "NMHL — Nhà máy Hạ Long" tạo trước khi có tính năng này.
+    - Không khớp gì → tạo dòng mới.
+    """
+    from sqlalchemy import select
+
+    from . import site_registry
+    from .common import new_id
+    from .models.warehouse import FactoryLocation
+
+    reg = site_registry.registry()
+    if len(reg) < 2:
+        return
+    for a_code, a_entry in reg.items():
+        session = a_entry.sessionmaker()
+        try:
+            changed = False
+            rows = list(session.execute(select(FactoryLocation)).scalars())
+            for b_code, b_entry in reg.items():
+                if b_code == a_code:
+                    continue
+                if any(r.site_code == b_code for r in rows):
+                    continue
+                target_name = (b_entry.label or "").strip().lower()
+                candidate = next(
+                    (r for r in rows if not r.site_code and (r.name or "").strip().lower() == target_name),
+                    None) if target_name else None
+                if candidate:
+                    candidate.site_code = b_code
+                else:
+                    session.add(FactoryLocation(factory_id=new_id(), code=b_code.upper(),
+                                                name=b_entry.label, site_code=b_code, active=True))
+                changed = True
+            if changed:
+                session.commit()
+        finally:
+            session.close()
