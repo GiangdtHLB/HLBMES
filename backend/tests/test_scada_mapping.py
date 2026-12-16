@@ -50,7 +50,12 @@ def giamdoc_h(client):
 
 
 def test_equipment_empty_by_default(client, admin_h):
-    r = client.get("/api/integration/scada-mapping/equipment?site=dm&domain=brewhouse", headers=admin_h)
+    # domain="brewhouse" KHÔNG dùng ở đây — migration 4b7c2e9a1f03 nạp sẵn 13 thiết bị Đông Mai
+    # cho đúng site=dm/domain=brewhouse, nên trên CSDL test đã chạy đủ alembic upgrade head
+    # (SQL Server, khác SQLite ở trên dùng create_all() không chạy migration) danh sách KHÔNG
+    # rỗng — lỗi test phát hiện IT 2026-12-13, không phải lỗi code. Dùng domain không nhà máy
+    # nào từng khai để kiểm đúng ý "chưa cấu hình gì -> rỗng", không phụ thuộc migration seed.
+    r = client.get("/api/integration/scada-mapping/equipment?site=dm&domain=__chua_khai_bao__", headers=admin_h)
     assert r.status_code == 200, r.text
     assert r.json() == []
 
@@ -165,7 +170,10 @@ def test_invalid_site_returns_domain_error(client, admin_h):
 
 
 def test_field_mapping_empty_by_default(client, admin_h):
-    r = client.get("/api/integration/scada-mapping/field-mapping?site=dm&domain=filling_30k", headers=admin_h)
+    # Mirror test_equipment_empty_by_default ở trên — migration 9a1c3e7f2b5d nạp sẵn 8 field
+    # mapping cho đúng site=dm/domain=filling_30k, nên tránh domain này, dùng domain chưa nhà
+    # máy nào khai để kiểm đúng ý "chưa cấu hình gì -> rỗng".
+    r = client.get("/api/integration/scada-mapping/field-mapping?site=dm&domain=__chua_khai_bao__", headers=admin_h)
     assert r.status_code == 200, r.text
     assert r.json() == []
 

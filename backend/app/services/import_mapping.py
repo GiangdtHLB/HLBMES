@@ -217,6 +217,12 @@ def save_profile(db: Session, name: str, target_table: str, source_type: str, ke
                                   source_system=source_system, source_type=source_type or "csv",
                                   key_field=key_field or "code", created_by=user, created_at=utcnow())
     db.add(p)
+    # flush NGAY — bắt buộc trên SQL Server: IntegrationColumnMapping.profile_id là khoá ngoại
+    # tới IntegrationMappingProfile.profile_id, nhưng KHÔNG khai relationship() nên SQLAlchemy
+    # không tự biết thứ tự insert cha/con, chỉ gom chung 1 lượt flush lúc commit() → có lúc ghi
+    # IntegrationColumnMapping TRƯỚC IntegrationMappingProfile, vi phạm khoá ngoại (phát hiện IT
+    # 2026-12-13, prod chưa có hồ sơ nào nên chưa ai gặp).
+    db.flush()
     mappings = mappings or {}
     defaults = defaults or {}
     rules = rules or {}

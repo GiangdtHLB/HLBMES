@@ -65,6 +65,12 @@ def _append(db: Session, conv_id: str, role: str, content: str,
         AiMessage.conv_id == conv_id)).scalar() or 0) + 1
     db.add(AiMessage(msg_id=new_id(), conv_id=conv_id, seq=seq, role=role, content=content,
                      tools_used=",".join(tools) if tools else None, mode=mode))
+    # BẮT BUỘC flush ngay — session autoflush=False, 2 lượt "user"/"assistant" gọi hàm này LIÊN
+    # TIẾP trong CÙNG 1 transaction (chat_with_memory/stream_chat_with_memory). Thiếu flush, lần
+    # gọi thứ 2 đọc lại max(seq) KHÔNG thấy dòng vừa add ở lần 1 → cả 2 dòng cùng 1 seq (phát
+    # hiện IT 2026-12-13: 54/54 hội thoại AI trên prod bị trùng seq, lịch sử chat có thể hiện
+    # ngược thứ tự).
+    db.flush()
 
 
 def chat_with_memory(db: Session, user: User, message: str, conversation_id: str = None) -> dict:
