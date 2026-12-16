@@ -17,20 +17,17 @@ from ..common import Role, new_id, utcnow
 from ..database import get_db
 from ..errors import NotFoundError
 from ..models.audit import AuditLog
-from ..models.integration import ApiKey, TxngConfig, TxngSyncLog, Webhook
+from ..models.integration import ApiKey, Webhook
 from ..schemas import (
     ScadaEquipmentIn,
     ScadaFieldMappingIn,
     ScadaStepLabelIn,
     SqlConnectionIn,
-    TxngConfigIn,
-    TxngSyncIn,
 )
 from ..security import User, get_current_user, require_api_key, require_role
 from ..services import ai_tools
 from ..services import integration_connection as sqlconn_svc
 from ..services import scada_mapping as scada_mapping_svc
-from ..services import txng_client, txng_sync
 
 
 class ExternalEventIn(BaseModel):
@@ -314,80 +311,6 @@ def delete_scada_field_mapping(site: str, domain: str, field_key: str,
                                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     require_role(user, Role.ADMIN)
     scada_mapping_svc.delete_field_mapping(db, site, domain, field_key)
-
-
-# ---------- Cổng TXNG Quốc gia (nội bộ, admin) — xem services/txng_client.py/txng_sync.py ----------
-_TXNG_SYNC_FNS = {
-    "lenh_san_xuat": txng_sync.sync_production_order,
-    "che_bien_dong_goi": txng_sync.sync_processing_event,
-    "kho_tong": txng_sync.sync_warehouse_event,
-}
-
-
-@admin.get("/txng/config")
-def get_txng_config(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    require_role(user, Role.ADMIN)
-    cfg = txng_client.get_config(db)
-    if not cfg:
-        cfg = TxngConfig(config_id="default")
-        db.add(cfg)
-        db.commit()
-    # Không bao giờ trả lại client_secret thật, chỉ cờ đã đặt hay chưa (mirror SqlConnection).
-    return {"enabled": cfg.enabled, "client_id": cfg.client_id, "client_secret_set": bool(cfg.client_secret),
-            "sso_url": cfg.sso_url, "api_base_url": cfg.api_base_url,
-            "updated_by": cfg.updated_by, "updated_at": cfg.updated_at}
-
-
-@admin.put("/txng/config")
-def update_txng_config(payload: TxngConfigIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    require_role(user, Role.ADMIN)
-    cfg = txng_client.get_config(db)
-    if not cfg:
-        cfg = TxngConfig(config_id="default")
-        db.add(cfg)
-    cfg.enabled = payload.enabled
-    cfg.client_id = payload.client_id
-    if payload.client_secret is not None:   # None = giữ nguyên secret cũ (mirror SqlConnection.password)
-        cfg.client_secret = payload.client_secret
-    cfg.sso_url = payload.sso_url
-    cfg.api_base_url = payload.api_base_url
-    cfg.updated_by = user.username
-    cfg.updated_at = utcnow()
-    db.commit()
-    return {"enabled": cfg.enabled, "client_id": cfg.client_id, "client_secret_set": bool(cfg.client_secret),
-            "sso_url": cfg.sso_url, "api_base_url": cfg.api_base_url}
-
-
-@admin.post("/txng/test-token")
-def test_txng_token(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    require_role(user, Role.ADMIN)
-    cfg = txng_client.get_config(db)
-    if not txng_client.is_configured(cfg):
-        return {"ok": False, "message": "Chưa bật/chưa nhập đủ Client Id + Client Secret."}
-    try:
-        return txng_client.test_token(cfg)
-    except Exception as e:
-        return {"ok": False, "message": str(e)}
-
-
-@admin.get("/txng/sync-log")
-def list_txng_sync_log(limit: int = 50, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    require_role(user, Role.ADMIN)
-    rows = db.execute(select(TxngSyncLog).order_by(TxngSyncLog.created_at.desc()).limit(min(limit, 200))).scalars().all()
-    return rows
-
-
-@admin.post("/txng/sync/{service}")
-def trigger_txng_sync(service: str, payload: TxngSyncIn, db: Session = Depends(get_db),
-                      user: User = Depends(get_current_user)):
-    """Gửi thử 1 lần lên Cổng TXNG Quốc gia (để kiểm tra khi đã có Client Id/Secret + sandbox
-    thật — payload do người gọi tự soạn, xem docstring từng hàm trong services/txng_sync.py về
-    hình dạng JSON kỳ vọng)."""
-    require_role(user, Role.ADMIN)
-    fn = _TXNG_SYNC_FNS.get(service)
-    if not fn:
-        raise NotFoundError(f"Không có dịch vụ '{service}' (hợp lệ: {', '.join(_TXNG_SYNC_FNS)}).")
-    return fn(db, payload.entity_id, payload.payload, user=user)
 
 
 router.include_router(admin)
