@@ -57,13 +57,13 @@ def _lot_touched_since_consume(db: Session, lot_id: str, since_time, exclude_bat
     25/11 — bị chặn hoàn lại Thực tế oan dù lô chỉ TĂNG tồn, không hề bị rút đi đâu). Chiều NGƯỢC
     LẠI (phân xưởng -> nơi khác, tức rút bớt khỏi lô) hoặc bất kỳ movement nào khác vẫn bị chặn
     như cũ."""
-    other_edge = db.execute(select(func.count()).select_from(GenealogyEdge).where(
-        GenealogyEdge.from_type == "lot", GenealogyEdge.from_id == lot_id,
-        GenealogyEdge.relation == GenealogyRelation.CONSUME.value,
-        GenealogyEdge.to_id != exclude_batch_id,
-        GenealogyEdge.event_time > since_time)).scalar_one()
-    if other_edge > 0:
-        return True
+    # Tiêu thụ TIẾP bởi mẻ/lô lọc/lô chiết KHÁC (cạnh genealogy CONSUME) KHÔNG còn tính là "bị
+    # động tới" (yêu cầu dev 2026-12-16, mẻ 3040/CaCl2/lô 2026-00471 bị chặn oan phải sửa tay
+    # bằng SQL): hoàn lại chỉ CỘNG đúng phần mẻ này đã ghi thừa vào tồn HIỆN TẠI (qua
+    # _adjust_lot_quantity_atomic), còn phần mẻ khác lấy đã được trừ riêng — số học vẫn khớp
+    # với vật lý (VD lô 10, mẻ A ghi 4 nhưng thật dùng 2, mẻ B lấy 6 -> vật lý còn 2 = 0 + hoàn 2),
+    # không tạo tồn ảo hay âm tồn. `exclude_batch_id` giữ trong chữ ký cho tương thích lời gọi.
+    # Chỉ còn chặn movement RÚT BỚT/chuyển đi khỏi lô (bên dưới).
     other_mvs = db.execute(select(StockMovement.location_from, StockMovement.location_to).where(
         StockMovement.lot_id == lot_id, StockMovement.movement_type != "receipt",
         StockMovement.created_at > since_time)).all()
@@ -870,9 +870,8 @@ def adjust_actual(db: Session, batch_id: str, material_code: str, new_actual: fl
         for edge, lot, take in plan_refund:
             if _lot_touched_since_consume(db, lot.lot_id, edge.event_time, batch_id):
                 raise DomainError(
-                    f"Lô {lot.lot_code} đã được dùng tiếp (mẻ/lô lọc/lô chiết khác, hoặc điều "
-                    "chuyển/xuất kho) sau khi mẻ này tiêu thụ — không thể hoàn lại, sẽ làm sai "
-                    "lệch tồn kho.")
+                    f"Lô {lot.lot_code} đã bị điều chuyển/xuất đi khỏi kho phân xưởng sau khi "
+                    "mẻ này tiêu thụ — không thể hoàn lại, sẽ làm sai lệch tồn kho.")
         for edge, lot, take in plan_refund:
             lot = warehouse_svc._adjust_lot_quantity_atomic(db, lot.lot_id, take)
             if lot.status == LotStatus.CONSUMED.value:

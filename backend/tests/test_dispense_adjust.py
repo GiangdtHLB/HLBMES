@@ -255,12 +255,11 @@ def test_adjust_decrease_blocked_when_own_output_consumed_downstream(client, adm
     assert blocked.status_code == 409, blocked.text
 
 
-def test_adjust_decrease_blocked_when_lot_consumed_by_other_batch_since(client, admin_h):
-    """Lô mà mẻ này đã lấy, nếu bị MẺ KHÁC dùng tiếp (rút cạn) sau đó, không thể hoàn lại nữa dù
-    chính mẻ này chưa khóa EBR — hoàn lúc này sẽ tạo tồn ảo (lô báo "còn hàng" nhưng vật lý không
-    còn gì, do mẻ khác đã lấy hết) — phát hiện thực tế 2026-10-07 khi audit theo yêu cầu người
-    dùng, chưa từng xảy ra trên dữ liệu thật nhưng lỗ hổng cấu trúc có thật. Mirror đúng chặn
-    "lô đã bị động tới" của warehouse.py::_lot_touched_since."""
+def test_adjust_decrease_allowed_when_lot_consumed_by_other_batch_since(client, admin_h):
+    """ĐỔI 2026-12-16 (yêu cầu dev, mẻ 3040/CaCl2/lô 2026-00471 bị chặn oan phải sửa tay SQL):
+    lô mà mẻ A đã lấy, SAU ĐÓ mẻ B lấy tiếp (kể cả rút về 0) — vẫn PHẢI hoàn lại được cho mẻ A.
+    Hoàn lại chỉ cộng đúng phần A ghi thừa vào tồn hiện tại: lô 10, A ghi 4 (thật dùng 2), B lấy
+    6 -> vật lý còn 2 = 0 + hoàn 2 -> không tồn ảo. Trước đây (2026-10-07) chặn 409."""
     material_id, code = _new_material(client, admin_h, "DECTOUCH01")
     lot_id = _receive_workshop_lot(client, admin_h, material_id, 10, days_to_expiry=10)
     version_id = _recipe_version(client, admin_h, "DECTOUCH01", code, qty=100, base_qty=100)
@@ -277,14 +276,36 @@ def test_adjust_decrease_blocked_when_lot_consumed_by_other_batch_since(client, 
     lot_before = next(l for l in client.get("/api/lots", headers=admin_h).json() if l["lot_id"] == lot_id)
     assert lot_before["quantity"] == 0.0
 
+    ok = client.post(f"/api/dispense/{batch_a}/adjust", headers=admin_h,
+                     json={"material_code": code, "new_actual": 2, "reason": "cân lại thấy dùng ít hơn"})
+    assert ok.status_code == 200, ok.text
+    assert _bom_actual(client, admin_h, batch_a, code) == 2.0
+    assert _bom_actual(client, admin_h, batch_b, code) == 6.0   # mẻ B không bị đụng
+    lot_after = next(l for l in client.get("/api/lots", headers=admin_h).json() if l["lot_id"] == lot_id)
+    assert lot_after["quantity"] == 2.0   # 10 - 4 - 6 + 2
+
+
+def test_adjust_decrease_still_blocked_when_lot_transferred_out_since(client, admin_h):
+    """Ngược lại: CẢ lô bị chuyển đi khỏi Kho phân xưởng sau khi mẻ tiêu thụ (lô giờ nằm ở kho
+    khác, còn phần mẻ ghi thừa vật lý vẫn ở phân xưởng) thì VẪN chặn hoàn lại như cũ — chỉ nới cho
+    trường hợp tiêu thụ tiếp (2026-12-16). (Chuyển 1 PHẦN thì tách sang lô mới, lô gốc vẫn ở phân
+    xưởng nên hoàn lại vào lô gốc vẫn đúng — không chặn.)"""
+    material_id, code = _new_material(client, admin_h, "DECXFER01")
+    lot_id = _receive_workshop_lot(client, admin_h, material_id, 10, days_to_expiry=10)
+    version_id = _recipe_version(client, admin_h, "DECXFER01", code, qty=100, base_qty=100)
+    batch_a = _new_batch(client, admin_h, version_id, planned_qty=100, suffix="DECXFER01-A", allow_shortage=True)
+    disp_a = client.post(f"/api/dispense/{batch_a}", headers=admin_h,
+                        json={"lines": [{"material_code": code, "quantity": 4}]})
+    assert disp_a.status_code == 200, disp_a.text
+
+    out = client.post("/api/warehouse/transfer", headers=admin_h,
+                      json={"lot_id": lot_id, "quantity": 6, "location_to": "Kho công ty",
+                            "reason": "tra het ve kho cong ty sau khi me da cap lieu"})
+    assert out.status_code == 200, out.text
+
     blocked = client.post(f"/api/dispense/{batch_a}/adjust", headers=admin_h,
                           json={"material_code": code, "new_actual": 2, "reason": "cân lại thấy dùng ít hơn"})
     assert blocked.status_code == 409, blocked.text
-    assert "dùng tiếp" in blocked.json()["detail"].lower()
-
-    # Không đụng gì tới tồn kho hay Thực tế của mẻ A — chặn TRƯỚC khi sửa gì (all-or-nothing).
-    lot_after = next(l for l in client.get("/api/lots", headers=admin_h).json() if l["lot_id"] == lot_id)
-    assert lot_after["quantity"] == 0.0
     assert _bom_actual(client, admin_h, batch_a, code) == 4.0
 
 
