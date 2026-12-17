@@ -1,6 +1,7 @@
 """Khởi tạo SQLAlchemy engine/session. ACID transaction cho dữ liệu nghiệp vụ
 (tài liệu §8.1). Dùng session-per-request qua dependency get_db()."""
 
+import logging
 import os
 from collections.abc import Generator
 
@@ -181,7 +182,15 @@ def init_db(force: bool = False) -> None:
         if force or AUTO_CREATE or url.startswith("sqlite"):
             Base.metadata.create_all(bind=entry.engine)
 
-    _ensure_cross_site_factory_locations()
+    # Liên kết "Nhà máy khác" là tiện ích, KHÔNG được làm app không khởi động nổi: nếu 1 nhà máy
+    # phụ (MES_SITES) tạm không kết nối được / chưa chạy alembic tới head (VD cột site_code chưa
+    # có) / đổi mật khẩu SQL, lỗi ở đây trước đây làm lifespan nổ -> CẢ app (kể cả Đông Mai) chết.
+    # Ghi log rồi chạy tiếp; lần khởi động sau sẽ tự liên kết lại (idempotent).
+    try:
+        _ensure_cross_site_factory_locations()
+    except Exception:  # noqa: BLE001
+        logging.getLogger("mes.sites").exception(
+            "Không liên kết được 'Nhà máy khác' giữa các nhà máy lúc khởi động — bỏ qua, app vẫn chạy.")
 
 
 def _ensure_cross_site_factory_locations() -> None:
