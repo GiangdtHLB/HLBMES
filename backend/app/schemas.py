@@ -710,6 +710,7 @@ class LineIn(BaseModel):
 class LineUpdate(BaseModel):
     code: Optional[str] = None
     name: Optional[str] = None
+    kind: Optional[str] = None          # line | tank | tank_bbt | brewhouse — sửa lại khi tạo nhầm
     area: Optional[str] = None
     ideal_rate_per_min: Optional[float] = None
     capacity_uom: Optional[str] = None
@@ -1393,6 +1394,7 @@ class FactoryLocationIn(BaseModel):
     address: Optional[str] = None
     contact: Optional[str] = None
     active: bool = True
+    site_code: Optional[str] = None
 
 
 class FactoryLocationOut(ORMModel):
@@ -1402,6 +1404,38 @@ class FactoryLocationOut(ORMModel):
     address: Optional[str] = None
     contact: Optional[str] = None
     active: bool
+    site_code: Optional[str] = None
+
+
+class IncomingFactoryTransferOut(ORMModel):
+    transfer_id: str
+    source_site_code: str
+    source_site_label: str
+    source_movement_id: str
+    source_lot_code: str
+    source_lot_year: int
+    material_code: str
+    material_id: Optional[str] = None
+    quantity: float
+    uom: str
+    reason: Optional[str] = None
+    transferred_at: datetime
+    status: str
+    received_lot_id: Optional[str] = None
+    received_by: Optional[str] = None
+    received_at: Optional[datetime] = None
+    reject_reason: Optional[str] = None
+    decided_by: Optional[str] = None
+    decided_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class IncomingTransferReceiveIn(BaseModel):
+    location_id: Optional[str] = None
+
+
+class IncomingTransferRejectIn(BaseModel):
+    reason: str
 
 
 class ReturnToSupplierIn(BaseModel):
@@ -2319,6 +2353,7 @@ class BatchTankDailyReadingIn(BaseModel):
     do_s: Optional[float] = None
     mat_do_tb: Optional[float] = None
     ap_suat_bar: Optional[float] = None
+    ph: Optional[float] = None
     kcs: Optional[str] = None
     truc_ca: Optional[str] = None
 

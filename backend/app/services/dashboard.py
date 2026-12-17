@@ -1048,6 +1048,155 @@ def _qc_fail_by_stage(db: Session, now_local) -> dict:
     return {"by_month": by_month, "nam": nam}
 
 
+def _qty_l(value: Optional[float], uom: Optional[str]) -> float:
+    """Quy đổi 1 giá trị về LÍT theo đúng `uom` của chính bản ghi đó — mirror
+    production_reports.py::monthly_production_overview (dữ liệu thật BatchExecution.uom đang là
+    "hl", ~149 hl/mẻ). Không giả định mọi mẻ cùng đơn vị — luôn đọc uom riêng của từng dòng."""
+    from .production_reports import L_PER_HL
+    return (value or 0.0) * (L_PER_HL if (uom or "").strip().lower() == "hl" else 1.0)
+
+
+def _brewhouse_yield_by_month(db: Session, now_local) -> dict:
+    """Hiệu suất thu hồi dịch nấu (Brewhouse Yield %) = tổng actual_qty / tổng planned_qty (quy
+    đổi cùng về lít theo uom từng mẻ, xem _qty_l) — CHỈ tính mẻ ĐÃ CÓ actual_qty (đã kết thúc
+    nấu, actual_qty NULL nghĩa là mẻ đang chạy/chưa ghi nhận, không phải hao hụt 100%), theo
+    THÁNG 1→12 (nhóm theo start_at, mirror monthly_production_overview) + lũy kế năm (yêu cầu
+    người dùng 2026-12-13, mục 1 — KPI số 1 của bộ phận nấu theo chuẩn ngành bia, chưa có chỉ
+    tiêu nào trước đây đo HIỆU SUẤT thu hồi, chỉ có sản lượng tuyệt đối)."""
+    rows = db.execute(select(BatchExecution.start_at, BatchExecution.planned_qty,
+                             BatchExecution.actual_qty, BatchExecution.uom).where(
+        BatchExecution.actual_qty.isnot(None), BatchExecution.planned_qty > 0,
+    )).all()
+    planned_by_month = [0.0] * 12
+    actual_by_month = [0.0] * 12
+    planned_nam = actual_nam = 0.0
+    for start_at, planned_qty, actual_qty, uom in rows:
+        ld = _local_date(start_at)
+        if not ld or ld.year != now_local.year:
+            continue
+        p_l, a_l = _qty_l(planned_qty, uom), _qty_l(actual_qty, uom)
+        planned_by_month[ld.month - 1] += p_l
+        actual_by_month[ld.month - 1] += a_l
+        planned_nam += p_l
+        actual_nam += a_l
+
+    def _pct(planned, actual):
+        return round(actual / planned * 100, 1) if planned else None
+
+    return {
+        "by_month": [_pct(planned_by_month[i], actual_by_month[i]) for i in range(12)],
+        "nam": _pct(planned_nam, actual_nam),
+    }
+
+
+def _stage_loss_funnel(db: Session, now_local, wort_l_by_month: list, wort_l_nam: float) -> dict:
+    """Hao hụt lũy kế qua từng công đoạn (Nấu → Lên men → Lọc → Chiết), tính theo MẶT BẰNG KHỐI
+    LƯỢNG THEO KỲ (period mass-balance: tổng V vào/ra mỗi công đoạn TRONG CÙNG THÁNG/NĂM — KHÔNG
+    truy theo từng lô vật lý, vì độ trễ nấu→lên men→lọc→chiết (nhiều ngày tới vài tuần) khiến
+    truy lô-theo-lô không khả thi ở quy mô tháng; đây là cách tính hao hụt chuẩn ngành bia khi
+    không dựng được đồ thị phả hệ đầy đủ theo thời gian thực). Mốc ngày mỗi công đoạn mirror
+    ĐÚNG monthly_production_overview (Lọc→ended_at, Chiết→pack_date), riêng Lên men (BatchTank)
+    dùng created_at (mốc duy nhất sẵn có — lúc gộp mẻ vào tank). Đơn vị thống nhất LÍT (yêu cầu
+    người dùng 2026-12-13, mục 2 — "hao hụt ở khâu nào nhiều nhất")."""
+    tank_by_month = [0.0] * 12
+    tank_nam = 0.0
+    for created_at, volume_hl in db.execute(select(BatchTank.created_at, BatchTank.volume_hl)).all():
+        ld = _local_date(created_at)
+        if ld and ld.year == now_local.year:
+            v_l = (volume_hl or 0.0) * 100.0
+            tank_by_month[ld.month - 1] += v_l
+            tank_nam += v_l
+
+    filter_by_month = [0.0] * 12
+    filter_nam = 0.0
+    for ended_at, volume_hl in db.execute(select(BatchFilterLot.ended_at, BatchFilterLot.volume_hl)).all():
+        ld = _local_date(ended_at)
+        if ld and ld.year == now_local.year:
+            v_l = (volume_hl or 0.0) * 100.0
+            filter_by_month[ld.month - 1] += v_l
+            filter_nam += v_l
+
+    pack_by_month = [0.0] * 12
+    pack_nam = 0.0
+    for pack_date, qty in db.execute(select(BatchPackLot.pack_date, BatchPackLot.qty)).all():
+        ld = _local_date(pack_date)
+        if ld and ld.year == now_local.year:
+            pack_by_month[ld.month - 1] += qty or 0.0
+            pack_nam += qty or 0.0
+
+    def _row(wort, tank, filt, pack):
+        return {
+            "wort_l": round(wort, 1), "tank_in_l": round(tank, 1),
+            "filter_out_l": round(filt, 1), "pack_l": round(pack, 1),
+            "hao_hut_len_men_pct": round((wort - tank) / wort * 100, 1) if wort else None,
+            "hao_hut_loc_pct": round((tank - filt) / tank * 100, 1) if tank else None,
+            "hao_hut_chiet_pct": round((filt - pack) / filt * 100, 1) if filt else None,
+            "hao_hut_tong_pct": round((wort - pack) / wort * 100, 1) if wort else None,
+        }
+
+    return {
+        "by_month": [_row(wort_l_by_month[i], tank_by_month[i], filter_by_month[i], pack_by_month[i])
+                     for i in range(12)],
+        "nam": _row(wort_l_nam, tank_nam, filter_nam, pack_nam),
+    }
+
+
+# Mốc ngày dùng để quy mẻ/tank/lô về đúng THÁNG trong _first_pass_quality_rate — mirror ĐÚNG
+# monthly_production_overview (Nấu→start_at, Lọc→ended_at, Chiết→pack_date); Lên men
+# (BatchTank) dùng created_at — mirror _stage_loss_funnel ở trên (cùng 1 quy ước cho cả 2 hàm).
+_STAGE_DATE_ATTR = {"batch": "start_at", "batch_tank": "created_at",
+                    "batch_filter_lot": "ended_at", "batch_pack_lot": "pack_date"}
+
+
+def _first_pass_quality_rate(db: Session, now_local) -> dict:
+    """Tỷ lệ % LÔ đạt TẤT CẢ chỉ tiêu ngay từ lần đo đầu — First-Pass Quality Rate theo chuẩn
+    ngành bia (yêu cầu người dùng 2026-12-13, mục 3). Khác _qc_fail_by_stage (đếm SỰ KIỆN fail):
+    ở đây đếm theo LÔ — mẫu số là số lô ĐÃ CÓ kết quả QC (PASS/FAIL, bỏ PENDING = chưa đo xong)
+    được tạo trong kỳ, tử số là trong đó bao nhiêu lô KHÔNG dính FAIL nào (dù chỉ 1 chỉ tiêu).
+    Kỳ tính theo mốc ngày riêng của CHÍNH lô đó (_STAGE_DATE_ATTR), không theo recorded_at của
+    QualityResult — để khớp đúng "lô sản xuất trong tháng X" như các báo cáo sản lượng khác."""
+    rows = db.execute(select(QualityResult.scope_type, QualityResult.scope_id, QualityResult.status).where(
+        QualityResult.scope_type.in_(_QC_FAIL_SCOPE_TO_STAGE.keys()),
+        QualityResult.status.in_((ResultStatus.PASS.value, ResultStatus.FAIL.value)),
+    )).all()
+    has_fail: dict[tuple[str, str], bool] = {}
+    for scope_type, scope_id, status in rows:
+        key = (scope_type, scope_id)
+        has_fail[key] = has_fail.get(key, False) or status == ResultStatus.FAIL.value
+
+    ids_by_scope: dict[str, list[str]] = {}
+    for scope_type, scope_id in has_fail:
+        ids_by_scope.setdefault(scope_type, []).append(scope_id)
+
+    lot_date: dict[tuple[str, str], date] = {}
+    for scope_type, ids in ids_by_scope.items():
+        model = _SCOPE_MODELS[scope_type]
+        pk_col = getattr(model, _SCOPE_PK_ATTR[scope_type])
+        date_col = getattr(model, _STAGE_DATE_ATTR[scope_type])
+        for scope_id, dt in db.execute(select(pk_col, date_col).where(pk_col.in_(ids))).all():
+            ld = _local_date(dt)
+            if ld:
+                lot_date[(scope_type, scope_id)] = ld
+
+    by_month = [{k: {"tested": 0, "ok": 0} for k in QC_FAIL_STAGE_LABELS} for _ in range(12)]
+    nam = {k: {"tested": 0, "ok": 0} for k in QC_FAIL_STAGE_LABELS}
+    for key, failed in has_fail.items():
+        ld = lot_date.get(key)
+        if not ld or ld.year != now_local.year:
+            continue
+        stage = _QC_FAIL_SCOPE_TO_STAGE[key[0]]
+        nam[stage]["tested"] += 1
+        by_month[ld.month - 1][stage]["tested"] += 1
+        if not failed:
+            nam[stage]["ok"] += 1
+            by_month[ld.month - 1][stage]["ok"] += 1
+
+    def _pct(d):
+        return {k: (round(v["ok"] / v["tested"] * 100, 1) if v["tested"] else None) for k, v in d.items()}
+
+    return {"by_month": [_pct(m) for m in by_month], "nam": _pct(nam)}
+
+
 def company_overview() -> dict:
     """Tổng hợp số liệu CẢ NHIỀU NHÀ MÁY trong 1 lần gọi — màn hình DUY NHẤT trong toàn hệ
     thống đọc nhiều hơn 1 database cùng lúc (mọi màn hình khác chỉ đọc đúng 1 DB theo nhà máy
@@ -1119,6 +1268,9 @@ def company_overview() -> dict:
             )
             tong_ferment_hl = sum(t["on_hand"] or 0.0 for t in ferment_tanks)
             qc_fail_stage = _qc_fail_by_stage(db, now_local)
+            yield_stage = _brewhouse_yield_by_month(db, now_local)
+            loss_stage = _stage_loss_funnel(db, now_local, wort_l_by_month, wort_l_nam)
+            first_pass = _first_pass_quality_rate(db, now_local)
 
             sites_out.append({
                 "code": entry.code, "label": entry.label, "ok": True,
@@ -1136,6 +1288,12 @@ def company_overview() -> dict:
                 "wort_l_by_month": wort_l_by_month,
                 "qc_fail_by_stage_nam": qc_fail_stage["nam"],
                 "qc_fail_by_stage_by_month": qc_fail_stage["by_month"],
+                "brewhouse_yield_by_month": yield_stage["by_month"],
+                "brewhouse_yield_nam": yield_stage["nam"],
+                "stage_loss_by_month": loss_stage["by_month"],
+                "stage_loss_nam": loss_stage["nam"],
+                "first_pass_by_month": first_pass["by_month"],
+                "first_pass_nam": first_pass["nam"],
             })
         except Exception as exc:
             sites_out.append({"code": entry.code, "label": entry.label, "ok": False, "error": str(exc)})

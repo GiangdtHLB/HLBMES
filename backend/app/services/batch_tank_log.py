@@ -188,10 +188,12 @@ def upsert_daily_readings(db: Session, tank_id: str, rows: list[dict], user: Use
         # đổi (yêu cầu người dùng 2026-09-16: "ấn lưu thì lưu cho lần nhập gần nhất... mỗi hàng
         # sẽ có 1 thời gian riêng"). Chỉ cập nhật "Người ghi"/giờ của ĐÚNG NHÓM TRƯỜNG (đo đạc/
         # KCS/trực ca) khi giá trị CỦA CHÍNH DÒNG ĐÓ thật sự đổi so với đã lưu.
-        new_measure = (row.get("nhiet_do_c"), row.get("do_s"), row.get("mat_do_tb"), row.get("ap_suat_bar"))
-        measure_changed = (reading.nhiet_do_c, reading.do_s, reading.mat_do_tb, reading.ap_suat_bar) != new_measure
+        new_measure = (row.get("nhiet_do_c"), row.get("do_s"), row.get("mat_do_tb"), row.get("ap_suat_bar"),
+                      row.get("ph"))
+        measure_changed = (reading.nhiet_do_c, reading.do_s, reading.mat_do_tb, reading.ap_suat_bar,
+                          reading.ph) != new_measure
         reading.reading_date = row.get("reading_date")
-        reading.nhiet_do_c, reading.do_s, reading.mat_do_tb, reading.ap_suat_bar = new_measure
+        reading.nhiet_do_c, reading.do_s, reading.mat_do_tb, reading.ap_suat_bar, reading.ph = new_measure
         if not any(v is not None for v in new_measure):
             reading.measured_by = None
             reading.measured_at = None

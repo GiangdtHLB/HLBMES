@@ -11,7 +11,7 @@ xưởng tạo có thể gồm NHIỀU dòng vật tư khác nhau (line). Thủ 
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, UnicodeText, Float, ForeignKey, Unicode
+from sqlalchemy import Boolean, Integer, UnicodeText, Float, ForeignKey, Unicode, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..common import UTCDateTime, new_id, utcnow
@@ -61,7 +61,15 @@ class StockMovement(Base):
 
 class FactoryLocation(Base):
     """Danh mục nhà máy khác — đích của Điều chuyển Kho công ty → Nhà máy khác (khác nơi xuất
-    đến của WMS/Supplier, vốn dành cho nhà phân phối thành phẩm)."""
+    đến của WMS/Supplier, vốn dành cho nhà phân phối thành phẩm).
+
+    `site_code` (tuỳ chọn, 2026-12): mã nhà máy trong site_registry (VD "hl") — CHỈ khai khi
+    nhà máy đích này cũng chạy chính hệ MES này (đa nhà máy, chung 1 máy chủ, CSDL riêng). Khi
+    có giá trị, Điều chuyển sang nhà máy khác sẽ tự tạo 1 dòng "chờ nhận" THẬT SỰ bên CSDL nhà
+    máy đó (xem IncomingFactoryTransfer, services/warehouse.py::transfer_to_factory) để Thủ kho/
+    KCS bên đó xử lý (Nhận kho → đi qua đúng receive()/HOLD/duyệt QC như nhập kho NCC bình
+    thường). Để trống (mặc định, tương thích ngược) = nhà máy ngoài hệ thống — điều chuyển chỉ
+    là xuất kho có gắn nhãn, không tạo gì ở phía bên kia, y như hành vi trước 2026-12."""
     __tablename__ = "factory_location"
 
     factory_id: Mapped[str] = mapped_column(Unicode(64), primary_key=True, default=new_id)
@@ -70,6 +78,49 @@ class FactoryLocation(Base):
     address: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     contact: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    site_code: Mapped[Optional[str]] = mapped_column(Unicode(64), nullable=True)
+
+
+class IncomingFactoryTransfer(Base):
+    """Dòng "chờ nhận" tự động tạo ở CSDL nhà máy ĐÍCH khi 1 nhà máy khác (cùng hệ MES, đã khai
+    FactoryLocation.site_code) bấm "Điều chuyển sang nhà máy khác" (xem transfer_to_factory).
+
+    KHÔNG phải MaterialLot — chỉ là phiếu báo trước. Thủ kho đích bấm "Nhận kho" mới thật sự gọi
+    receive() tạo lô MỚI (mã lô mới sinh riêng theo không gian mã của CSDL đích — không dùng lại
+    lot_code nguồn, giữ `source_lot_code` chỉ để truy vết), đi qua ĐÚNG luồng HOLD chờ KCS khai
+    chỉ tiêu + duyệt như nhập kho NCC bình thường (yêu cầu người dùng 2026-12-13: "vẫn phải điền
+    lại chỉ tiêu theo Hạ Long... phải được KCS ký, thủ kho ký xác nhận thì vật tư đó mới về kho").
+
+    status: pending -> received (đã Nhận kho) | rejected (đích từ chối, lý do bắt buộc) |
+    cancelled (nhà máy NGUỒN "Hoàn tác" giao dịch gốc trong lúc còn pending — xem undo_issue,
+    đối chiếu qua source_site_code+source_movement_id). Khi đã "received", nguồn KHÔNG còn
+    "Hoàn tác" được nữa (chặn ở undo_issue) — hàng đã thật sự về kho đích, muốn thu hồi phải
+    điều chuyển NGƯỢC chiều."""
+    __tablename__ = "incoming_factory_transfer"
+    __table_args__ = (
+        UniqueConstraint("source_site_code", "source_movement_id", name="uq_incoming_transfer_source"),
+    )
+
+    transfer_id: Mapped[str] = mapped_column(Unicode(64), primary_key=True, default=new_id)
+    source_site_code: Mapped[str] = mapped_column(Unicode(64), index=True)
+    source_site_label: Mapped[str] = mapped_column(Unicode(255))
+    source_movement_id: Mapped[str] = mapped_column(Unicode(64), index=True)
+    source_lot_code: Mapped[str] = mapped_column(Unicode(64))
+    source_lot_year: Mapped[int] = mapped_column(Integer)
+    material_code: Mapped[str] = mapped_column(Unicode(64), index=True)
+    material_id: Mapped[Optional[str]] = mapped_column(ForeignKey("material.material_id"), nullable=True)
+    quantity: Mapped[float] = mapped_column(Float)
+    uom: Mapped[str] = mapped_column(Unicode(255))
+    reason: Mapped[Optional[str]] = mapped_column(UnicodeText, nullable=True)
+    transferred_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    status: Mapped[str] = mapped_column(Unicode(32), default="pending", index=True)
+    received_lot_id: Mapped[Optional[str]] = mapped_column(ForeignKey("material_lot.lot_id"), nullable=True)
+    received_by: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
+    received_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    reject_reason: Mapped[Optional[str]] = mapped_column(UnicodeText, nullable=True)
+    decided_by: Mapped[Optional[str]] = mapped_column(Unicode(255), nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
 class TransferPxRequest(Base):

@@ -15,11 +15,13 @@ from typing import Optional
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
+from datetime import date, timedelta
+
 from ..common import GenealogyRelation, new_id, utcnow
-from ..errors import AmbiguousNodeError
+from ..errors import AmbiguousNodeError, DomainError
 from ..models.batches import BatchExecution
 from ..models.batch_pipeline import BatchFilterLot, BatchPackLot, BatchTank
-from ..models.master import Material
+from ..models.master import FinishedProduct, Material
 from ..models.materials import GenealogyEdge, MaterialLot
 from ..models.wms import Pallet
 from . import qc_catalog
@@ -310,6 +312,30 @@ def recall_affected(db: Session, node_type: str, node_id: str) -> list[dict]:
 
     collect(tree)
     return out
+
+
+def list_pack_lots_by_date(db: Session, date_from_str: str, date_to_str: str) -> list[dict]:
+    """Liệt kê Lô thành phẩm (batch_pack_lot) theo khoảng `pack_date` (mốc bắt đầu chiết) —
+    phục vụ màn Truy xuất: người dùng chọn 1 ngày (hoặc khoảng ngày) thay vì phải gõ sẵn đúng
+    mã lô, xem CÓ BAO NHIÊU lô chiết trong khoảng đó rồi bấm vào 1 lô để Truy ngược/Truy xuôi
+    (yêu cầu người dùng 2026-12-15). `date_from_str`/`date_to_str` dạng "yyyy-mm-dd", HIỂU LÀ
+    ngày giờ VN — quy đổi qua cùng `_vn_day_start_utc` mà filter_production_report đã dùng
+    (tránh lỗi naive/tz-aware khi so với `pack_date` tz-aware đọc từ CSDL), `date_to_str` lấy
+    TRỌN ngày đó (mốc loại trừ = đầu ngày VN kế tiếp)."""
+    from .dashboard import _vn_day_start_utc
+    if not date_from_str or not date_to_str:
+        raise DomainError("Cần chọn đủ 'Từ ngày' và 'Đến ngày'.")
+    day_from = _vn_day_start_utc(date.fromisoformat(date_from_str))
+    day_to = _vn_day_start_utc(date.fromisoformat(date_to_str) + timedelta(days=1))
+    rows = db.execute(
+        select(BatchPackLot).where(BatchPackLot.pack_date >= day_from, BatchPackLot.pack_date < day_to)
+        .order_by(BatchPackLot.pack_date.desc())).scalars().all()
+    products = {p.finished_product_id: p for p in db.execute(select(FinishedProduct)).scalars().all()}
+    return [{
+        "pack_lot_id": p.pack_lot_id, "pack_lot_code": p.pack_lot_code, "pack_date": p.pack_date,
+        "qty": p.qty, "line": p.line,
+        "finished_product_name": products[p.finished_product_id].name if p.finished_product_id in products else None,
+    } for p in rows]
 
 
 def find_node(db: Session, code: str) -> Optional[tuple]:

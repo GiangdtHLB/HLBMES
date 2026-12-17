@@ -18,8 +18,8 @@ from ..models.master import Material
 from ..models.materials import GenealogyEdge, MaterialLocation, MaterialLot
 from ..models.materials_ext import Dispense, DispenseLine
 from ..models.quality import Deviation, QualityResult
-from ..models.warehouse import (FactoryLocation, MaterialRequest, MaterialRequestLine, SangNgangRequest,
-                                StockCount, StockCountLine, StockMovement, TransferKcPxRequest,
+from ..models.warehouse import (FactoryLocation, IncomingFactoryTransfer, MaterialRequest, MaterialRequestLine,
+                                SangNgangRequest, StockCount, StockCountLine, StockMovement, TransferKcPxRequest,
                                 TransferPxRequest)
 from ..security import User, has_scope, require_perm, require_role, require_scope
 from . import bom
@@ -585,14 +585,132 @@ def transfer_to_factory(db: Session, lot_id: str, quantity: float, factory_id: s
     sau đó chỉ ADMIN mới hoàn tác được (xem undo_issue). `requested_transfer_date` (tuỳ chọn):
     "Ngày đề nghị điều chuyển" — dùng làm `ts` hiệu lực của StockMovement (issue() tự chặn nếu
     ở tương lai), mirror MaterialRequest.requested_receipt_date/TransferKcPxRequest.
-    requested_transfer_date (yêu cầu người dùng 2026-09-16)."""
+    requested_transfer_date (yêu cầu người dùng 2026-09-16).
+
+    Nhà máy đích CÓ khai `FactoryLocation.site_code` (cùng hệ MES, CSDL riêng — yêu cầu người
+    dùng 2026-12-13): kiểm tra TRƯỚC khi trừ tồn ở đây rằng vật tư đã có trong danh mục CSDL
+    đích (chặn hẳn nếu chưa — quyết định người dùng: "Chưa tồn tại thì chặn luôn", bắt đồng bộ
+    Danh mục NVL trước), rồi sau khi xuất kho thành công, tạo 1 dòng IncomingFactoryTransfer
+    THẬT SỰ bên CSDL đích (ghi trực tiếp qua site_registry, mirror sync_materials_to_sites) để
+    Thủ kho/KCS bên đó xử lý. Nhà máy đích KHÔNG khai site_code (nhà máy ngoài hệ thống) → giữ
+    nguyên hành vi cũ, chỉ là xuất kho có gắn nhãn."""
     require_perm(user, "warehouse.issue")
     lot = _lot(db, lot_id)
     if _is_workshop_location(lot.location):
         raise DomainError(f"Lô {lot.lot_code} đang ở Kho phân xưởng — chỉ điều chuyển sang nhà "
                           "máy khác được lô đang ở Kho công ty.")
-    return issue(db, lot_id, quantity, user, mode="dieu_chuyen_nha_may", reason=reason,
-                destination_factory_id=factory_id, issued_at=requested_transfer_date)
+    factory = db.get(FactoryLocation, factory_id)
+    if not factory or not factory.active:
+        raise DomainError("Nhà máy đích không tồn tại hoặc đã ngừng hoạt động.")
+
+    from .. import site_registry
+    dest_entry = site_registry.get_site(factory.site_code) if factory.site_code else None
+    material = db.get(Material, lot.material_id) if lot.material_id else None
+    lot_code, lot_year, lot_uom = lot.lot_code, lot.lot_year, lot.uom
+
+    target_db = None
+    if dest_entry:
+        if not material:
+            raise DomainError("Lô không gắn vật tư cụ thể, không điều chuyển liên kết nhà máy được.")
+        target_db = dest_entry.sessionmaker()
+        try:
+            exists = target_db.execute(
+                select(Material).where(Material.code == material.code)).scalar_one_or_none()
+            if not exists:
+                raise DomainError(
+                    f"Vật tư '{material.code}' chưa có trong danh mục nhà máy '{dest_entry.label}' — "
+                    "vào Danh mục › Nguyên vật liệu, đồng bộ sang trước khi điều chuyển.")
+        except Exception:
+            target_db.close()
+            raise
+
+    try:
+        result = issue(db, lot_id, quantity, user, mode="dieu_chuyen_nha_may", reason=reason,
+                      destination_factory_id=factory_id, issued_at=requested_transfer_date)
+    except Exception:
+        if target_db:
+            target_db.close()
+        raise
+
+    if dest_entry:
+        own_site_code = user.site_id or site_registry.default_site_code()
+        own_site_label = user.site_label or site_registry.get_site(own_site_code).label
+        try:
+            row = IncomingFactoryTransfer(
+                transfer_id=new_id(), source_site_code=own_site_code, source_site_label=own_site_label,
+                source_movement_id=result["movement_id"], source_lot_code=lot_code, source_lot_year=lot_year,
+                material_code=material.code, material_id=exists.material_id, quantity=quantity, uom=lot_uom,
+                reason=reason, transferred_at=requested_transfer_date or utcnow(), status="pending")
+            target_db.add(row)
+            record_audit(target_db, entity_type="incoming_factory_transfer", entity_id=row.transfer_id,
+                        action="create", actor=user,
+                        after={"source_lot_code": lot_code, "material_code": material.code, "quantity": quantity},
+                        reason=f"Điều chuyển từ nhà máy '{own_site_label}'")
+            target_db.commit()
+        finally:
+            target_db.close()
+    return result
+
+
+def list_incoming_transfers(db: Session, status: str = None) -> list:
+    stmt = select(IncomingFactoryTransfer).order_by(IncomingFactoryTransfer.created_at.desc())
+    if status:
+        stmt = stmt.where(IncomingFactoryTransfer.status == status)
+    return db.execute(stmt).scalars().all()
+
+
+def receive_incoming_transfer(db: Session, transfer_id: str, user: User, location_id: str = None) -> dict:
+    """Thủ kho bấm "Nhận kho" 1 dòng chờ nhận từ nhà máy khác — tạo MaterialLot MỚI tại CSDL nhà
+    máy này qua ĐÚNG receive() (mirror nhập kho NCC bình thường): mã lô mới tự sinh riêng (không
+    dùng lại mã lô nguồn — (lot_year, lot_code) là không gian mã riêng của từng CSDL), tự vào
+    HOLD nếu vật tư cần KCS khai chỉ tiêu + duyệt (requires_kcs_hold) — giữ tham chiếu lô nguồn
+    qua `ref_doc` để truy vết (yêu cầu người dùng 2026-12-13)."""
+    require_perm(user, "warehouse.receive")
+    row = db.get(IncomingFactoryTransfer, transfer_id)
+    if not row:
+        raise NotFoundError("Dòng chờ nhận không tồn tại.")
+    if row.status != "pending":
+        raise DomainError(f"Dòng này đã ở trạng thái '{row.status}', không nhận lại được.")
+    material = db.get(Material, row.material_id) if row.material_id else None
+    if not material:
+        raise DomainError(f"Vật tư '{row.material_code}' không còn tồn tại trong danh mục — liên hệ Admin.")
+    ref_doc = f"Điều chuyển nội bộ từ {row.source_site_label} — lô {row.source_lot_code}"
+    reason = f"Nhận điều chuyển từ {row.source_site_label}" + (f" — {row.reason}" if row.reason else "")
+    result = receive(db, {
+        "material_id": material.material_id, "quantity": row.quantity, "uom": row.uom,
+        "location": "Kho công ty", "location_id": location_id, "reason": reason, "ref_doc": ref_doc,
+    }, user)
+    row.status = "received"
+    row.received_lot_id = result["lot_id"]
+    row.received_by = user.username
+    row.received_at = utcnow()
+    record_audit(db, entity_type="incoming_factory_transfer", entity_id=row.transfer_id, action="receive",
+                actor=user, after={"lot_id": result["lot_id"], "lot_code": result["lot_code"]})
+    db.commit()
+    return {"transfer_id": row.transfer_id, **result}
+
+
+def reject_incoming_transfer(db: Session, transfer_id: str, user: User, reason: str) -> dict:
+    """Từ chối 1 dòng chờ nhận (hàng/SL thực tế không đúng...) — CHỈ đổi trạng thái bên ĐÍCH,
+    KHÔNG tự động hoàn tồn bên nhà máy NGUỒN (2 CSDL khác nhau, không có giao dịch 2 pha) — nhà
+    máy nguồn phải tự "Hoàn tác" (chỉ Admin, xem undo_issue) sau khi biết bị từ chối (quyết định
+    người dùng 2026-12-13: "Cho phép đích từ chối/hủy")."""
+    require_perm(user, "warehouse.receive")
+    if not reason or not reason.strip():
+        raise DomainError("Phải nhập lý do từ chối.")
+    row = db.get(IncomingFactoryTransfer, transfer_id)
+    if not row:
+        raise NotFoundError("Dòng chờ nhận không tồn tại.")
+    if row.status != "pending":
+        raise DomainError(f"Dòng này đã ở trạng thái '{row.status}', không từ chối được.")
+    row.status = "rejected"
+    row.reject_reason = reason
+    row.decided_by = user.username
+    row.decided_at = utcnow()
+    record_audit(db, entity_type="incoming_factory_transfer", entity_id=row.transfer_id, action="reject",
+                actor=user, reason=reason)
+    db.commit()
+    return {"transfer_id": row.transfer_id, "status": row.status}
 
 
 def approve_transfer_to_factory(db: Session, movement_id: str, user: User) -> dict:
@@ -3606,6 +3724,47 @@ def return_to_supplier(db: Session, lot_id: str, quantity: float, user: User, re
     return issue(db, lot_id, quantity, user, mode="tra_ncc", reason=reason)
 
 
+def _guard_undo_factory_transfer(db: Session, mv: StockMovement, user: User) -> None:
+    """Trước khi Admin "Hoàn tác" 1 giao dịch Điều chuyển sang nhà máy khác CÓ kết nối CSDL
+    (FactoryLocation.site_code) — kiểm tra dòng IncomingFactoryTransfer tương ứng bên CSDL đích:
+    đã "received" (Thủ kho đích đã Nhận kho thật) thì CHẶN HẲN (hàng đã về kho đích, số liệu
+    không còn khớp nếu hoàn tác bên nguồn — muốn thu hồi phải điều chuyển chiều ngược lại), còn
+    "pending" thì cho hoàn tác và tự huỷ dòng chờ nhận bên đích (status="cancelled") để Thủ kho
+    đích không xử lý nhầm 1 giao dịch đã bị huỷ (yêu cầu người dùng 2026-12-13)."""
+    if not mv.destination_factory_id:
+        return
+    factory = db.get(FactoryLocation, mv.destination_factory_id)
+    if not factory or not factory.site_code:
+        return
+    from .. import site_registry
+    dest_entry = site_registry.get_site(factory.site_code)
+    if not dest_entry:
+        return
+    own_site_code = user.site_id or site_registry.default_site_code()
+    target_db = dest_entry.sessionmaker()
+    try:
+        row = target_db.execute(select(IncomingFactoryTransfer).where(
+            IncomingFactoryTransfer.source_site_code == own_site_code,
+            IncomingFactoryTransfer.source_movement_id == mv.movement_id,
+        )).scalar_one_or_none()
+        if not row:
+            return
+        if row.status == "received":
+            raise DomainError(
+                f"Nhà máy '{dest_entry.label}' đã Nhận kho lô này — không thể Hoàn tác, xử lý "
+                "bằng điều chuyển ngược chiều nếu cần thu hồi.")
+        if row.status == "pending":
+            row.status = "cancelled"
+            row.decided_by = user.username
+            row.decided_at = utcnow()
+            record_audit(target_db, entity_type="incoming_factory_transfer", entity_id=row.transfer_id,
+                        action="cancel_from_source", actor=user,
+                        reason=f"Nhà máy nguồn '{user.site_label or own_site_code}' đã Hoàn tác giao dịch gốc")
+            target_db.commit()
+    finally:
+        target_db.close()
+
+
 def undo_issue(db: Session, movement_id: str, user: User, strict: bool = True,
                 skip_perm_check: bool = False) -> dict:
     """Hoàn lại 1 giao dịch xuất tự do (mode="tu_do") hoặc điều chuyển sang nhà máy khác
@@ -3643,6 +3802,7 @@ def undo_issue(db: Session, movement_id: str, user: User, strict: bool = True,
         raise DomainError("Giao dịch này đã được hoàn lại trước đó.")
     if mv.mode == "dieu_chuyen_nha_may":
         require_role(user, Role.ADMIN)
+        _guard_undo_factory_transfer(db, mv, user)
     # ts=mv.ts (rà soát 2026-12, lỗi #9) — xem docstring return_stock: không truyền sẽ mặc định
     # utcnow() thật, làm cặp xuất/hoàn trả không triệt tiêu nhau khi dựng lại tồn as-of cho các
     # mốc giữa ngày xuất GỐC (có thể đã khai lùi) và ngày bấm "Hoàn tác" thật.

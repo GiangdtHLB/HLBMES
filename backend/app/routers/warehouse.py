@@ -11,6 +11,9 @@ from ..errors import DomainError
 from ..security import User, get_current_user, require_perm, require_role
 from ..services import warehouse as svc
 from ..schemas import (
+    IncomingFactoryTransferOut,
+    IncomingTransferReceiveIn,
+    IncomingTransferRejectIn,
     IssueIn,
     LotRelocateIn,
     MaterialLocationIn,
@@ -444,6 +447,24 @@ def transfer_to_factory(payload: TransferToFactoryIn, db: Session = Depends(get_
 def approve_transfer_to_factory(movement_id: str, db: Session = Depends(get_db),
                                 user: User = Depends(get_current_user)):
     return svc.approve_transfer_to_factory(db, movement_id, user)
+
+
+# ---- Chờ nhận điều chuyển từ nhà máy khác (chiều NHẬN, bên CSDL đích) ----
+@router.get("/incoming-transfers", response_model=list[IncomingFactoryTransferOut])
+def list_incoming_transfers(status: str = None, db: Session = Depends(get_db)):
+    return svc.list_incoming_transfers(db, status)
+
+
+@router.post("/incoming-transfers/{transfer_id}/receive")
+def receive_incoming_transfer(transfer_id: str, payload: IncomingTransferReceiveIn,
+                              db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return svc.receive_incoming_transfer(db, transfer_id, user, payload.location_id)
+
+
+@router.post("/incoming-transfers/{transfer_id}/reject")
+def reject_incoming_transfer(transfer_id: str, payload: IncomingTransferRejectIn,
+                             db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return svc.reject_incoming_transfer(db, transfer_id, user, payload.reason)
 
 
 # ---- Xuất tự do / Trả nhà cung cấp ----

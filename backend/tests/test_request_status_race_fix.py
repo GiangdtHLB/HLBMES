@@ -377,6 +377,11 @@ def test_undo_sang_ngang_race_only_one_reversal_wins(monkeypatch):
         # xưởng (nơi tạo lô ở trên) — StockMovement("transfer") ghi lại đúng chiều đó.
         mv = warehouse_svc._move(db, "transfer", _get(MaterialLot, lot_id), 70.0, user,
                                  location_to="Kho phân xưởng", mode="sang_ngang")
+        # flush TRƯỚC khi gán movement_id — mirror fix import_mapping.py::save_profile (IT
+        # 2026-12-13): SangNgangRequest.movement_id là ForeignKey("stock_movement.movement_id")
+        # KHÔNG khai relationship(), nên 1 lượt flush gộp UPDATE req + INSERT mv có thể không
+        # được SQLAlchemy sắp đúng thứ tự trên SQL Server.
+        db.flush()
         req.movement_id = mv.movement_id
         db.commit()
         request_id = req.request_id
