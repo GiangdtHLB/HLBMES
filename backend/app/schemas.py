@@ -710,6 +710,7 @@ class LineIn(BaseModel):
 class LineUpdate(BaseModel):
     code: Optional[str] = None
     name: Optional[str] = None
+    kind: Optional[str] = None          # line | tank | tank_bbt | brewhouse — sửa lại khi tạo nhầm
     area: Optional[str] = None
     ideal_rate_per_min: Optional[float] = None
     capacity_uom: Optional[str] = None

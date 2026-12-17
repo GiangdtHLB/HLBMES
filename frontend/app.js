@@ -14149,8 +14149,10 @@ function lineSectionHtml(kind, title, rows, canManage, noPerm, miAttr, areaOptio
   // volume/usable_pct mỗi lần render, không lưu riêng).
   const usableVol = (l) => (l.volume != null && l.usable_pct != null)
     ? `${Math.round(l.volume * l.usable_pct / 100 * 100) / 100} ${esc(l.volume_uom || "")}` : "—";
+  const kindLabel = (k) => k === "brewhouse" ? "Nhà nấu" : k === "tank_bbt" ? "Tank BBT" : k === "tank" ? "Tank" : "Dây chuyền (đóng gói)";
   const rowsHtml = rows.map(l => `<tr>
       <td><code class="k">${esc(l.code)}</code></td><td>${esc(l.name)}</td>
+      ${isLine ? `<td>${esc(kindLabel(l.kind))}</td>` : ""}
       <td>${esc(l.area || "—")}</td>
       <td>${isLine ? (l.ideal_rate_per_min ? l.ideal_rate_per_min + (l.capacity_uom ? " " + esc(l.capacity_uom) : "/phút") : "—")
                    : (l.volume ? l.volume + " " + esc(l.volume_uom || "") : "—")}</td>
@@ -14161,7 +14163,7 @@ function lineSectionHtml(kind, title, rows, canManage, noPerm, miAttr, areaOptio
         <button class="btn sm sec" data-ledit="${p}|${esc(l.line_id)}">Sửa</button>
         <button class="btn sm sec" data-ltoggle="${esc(l.line_id)}">${l.active ? "Ngừng" : "Bật lại"}</button>
         <button class="btn sm sec" data-ldel="${esc(l.line_id)}">Xóa</button></td>` : ""}</tr>`).join("")
-    || `<tr><td colspan="${(isLine ? 6 : 7) + (canManage ? 1 : 0)}" class="muted">Chưa có mục nào.</td></tr>`;
+    || `<tr><td colspan="${(isLine ? 7 : 7) + (canManage ? 1 : 0)}" class="muted">Chưa có mục nào.</td></tr>`;
   return `<div class="panel" ${miAttr || ""}><h2>${title} <span class="muted">(${rows.length})</span></h2>
     ${noPerm}
     ${canManage ? `<div class="row">
@@ -14176,7 +14178,7 @@ function lineSectionHtml(kind, title, rows, canManage, noPerm, miAttr, areaOptio
     ${isLine ? `<div class="muted" style="margin-top:6px">Mã nhận dạng — in/dập trên bao bì thực tế, giúp truy vết ngoài thị trường sản phẩm được chiết ở dây chuyền nào.</div>` : ""}
     <input class="searchbox" data-tbl="t_lines_${p}" placeholder="Tìm mã/tên..." style="margin-top:10px"/>
     <div class="tablewrap" style="margin-top:6px"><table id="t_lines_${p}">
-      <thead><tr><th>Mã</th><th>Tên</th><th>Khu vực</th><th>${isLine ? "Công suất" : "Thể tích"}</th>${isLine ? "<th>Mã nhận dạng</th>" : "<th>% khả dụng</th><th>Thể tích khả dụng</th>"}<th>Trạng thái</th>${canManage ? "<th></th>" : ""}</tr></thead>
+      <thead><tr><th>Mã</th><th>Tên</th>${isLine ? "<th>Loại</th>" : ""}<th>Khu vực</th><th>${isLine ? "Công suất" : "Thể tích"}</th>${isLine ? "<th>Mã nhận dạng</th>" : "<th>% khả dụng</th><th>Thể tích khả dụng</th>"}<th>Trạng thái</th>${canManage ? "<th></th>" : ""}</tr></thead>
       <tbody>${rowsHtml}</tbody>
     </table></div>
   </div>`;
@@ -15300,6 +15302,9 @@ VIEWS.master = async function () {
         <div class="field" style="margin-top:8px"><label>Tên</label><input id="le_name" value="${esc(l.name)}"/></div>
         <div class="field" style="margin-top:8px"><label>Khu vực</label><select id="le_area">${leAreaOptsHtml}</select></div>
         ${isLine ? `
+        <div class="field" style="margin-top:8px"><label>Loại</label><select id="le_kind">
+          <option value="line" ${l.kind === "line" ? "selected" : ""}>Dây chuyền (đóng gói)</option>
+          <option value="brewhouse" ${l.kind === "brewhouse" ? "selected" : ""}>Nhà nấu (brewhouse)</option></select></div>
         <div class="field" style="margin-top:8px"><label>Công suất</label><input id="le_rate" type="number" value="${l.ideal_rate_per_min ?? ""}"/></div>
         <div class="field" style="margin-top:8px"><label>Đơn vị công suất</label><input id="le_rate_uom" value="${esc(l.capacity_uom || "")}"/></div>
         <div class="field" style="margin-top:8px"><label>Mã nhận dạng</label><input id="le_idcode" value="${esc(l.identification_code || "")}" placeholder="VD: L03"/></div>` : `
@@ -15310,6 +15315,7 @@ VIEWS.master = async function () {
       $("le_save").onclick = () => guard(async () => {
         const payload = { code: $("le_code").value.trim(), name: $("le_name").value.trim(), area: $("le_area").value || null };
         if (isLine) {
+          payload.kind = $("le_kind").value;
           payload.ideal_rate_per_min = parseFloat($("le_rate").value) || 0;
           payload.capacity_uom = $("le_rate_uom").value.trim() || null;
           payload.identification_code = $("le_idcode").value.trim() || null;
