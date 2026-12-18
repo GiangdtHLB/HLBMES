@@ -362,3 +362,27 @@ def test_adjust_no_op_when_same_value_rejected(client, admin_h):
     same = client.post(f"/api/dispense/{batch_id}/adjust", headers=admin_h,
                        json={"material_code": code, "new_actual": 5, "reason": "không đổi gì"})
     assert same.status_code == 409, same.text
+
+
+def test_delete_batch_with_dispense_lines_succeeds(client, admin_h):
+    """Lỗi prod 18/12 (nhà máy Hạ Long, NMHLMES): "Xóa mẻ" một mẻ ĐÃ cấp liệu -> 500
+    "Internal Server Error" (UI báo 'Unexpected token I ... is not valid JSON'). SQL Server báo
+    vỡ FK dispense_line.dispense_id -> dispense: services/batches.py::delete_batch db.delete()
+    cả DispenseLine lẫn Dispense rồi flush 1 lần — 2 model không có relationship() nên unit of
+    work không biết phải xóa con trước cha. SQLite (bộ test mặc định) không bật FK nên không lộ."""
+    material_id, code = _new_material(client, admin_h, "DEL01")
+    lot_id = _receive_workshop_lot(client, admin_h, material_id, 20, days_to_expiry=30)
+    version_id = _recipe_version(client, admin_h, "DEL01", code, qty=10, base_qty=100)
+    batch_id = _new_batch(client, admin_h, version_id, planned_qty=100, suffix="DEL01", allow_shortage=True)
+    for q in (4, 3):
+        d = client.post(f"/api/dispense/{batch_id}", headers=admin_h,
+                        json={"lines": [{"material_code": code, "quantity": q}]})
+        assert d.status_code == 200, d.text
+    lot = next(l for l in client.get("/api/lots", headers=admin_h).json() if l["lot_id"] == lot_id)
+    assert lot["quantity"] == 13
+
+    r = client.delete(f"/api/batches/{batch_id}", headers=admin_h)
+    assert r.status_code == 204, r.text
+    assert client.get(f"/api/dispense?batch_id={batch_id}", headers=admin_h).json() == []
+    lot = next(l for l in client.get("/api/lots", headers=admin_h).json() if l["lot_id"] == lot_id)
+    assert lot["quantity"] == 20

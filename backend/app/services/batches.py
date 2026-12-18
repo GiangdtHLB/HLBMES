@@ -658,10 +658,17 @@ def delete_batch(db: Session, batch_id: str, user: User) -> None:
         db.delete(ya)
     for rd in db.execute(select(ProcessReading).where(ProcessReading.batch_id == batch_id)).scalars().all():
         db.delete(rd)
-    for disp in db.execute(select(Dispense).where(Dispense.batch_id == batch_id)).scalars().all():
+    # DispenseLine -> Dispense có FK thật nhưng KHÔNG có relationship() — unit of work không biết
+    # thứ tự, có thể DELETE dispense trước dispense_line trong cùng 1 flush -> SQL Server vỡ FK
+    # (lỗi prod 18/12 "Xóa mẻ" mẻ đã cấp liệu -> 500). Xóa + flush hết dòng con TRƯỚC, rồi mới
+    # xóa phiếu cha.
+    dispenses = db.execute(select(Dispense).where(Dispense.batch_id == batch_id)).scalars().all()
+    for disp in dispenses:
         for dl in db.execute(select(DispenseLine).where(
                 DispenseLine.dispense_id == disp.dispense_id)).scalars().all():
             db.delete(dl)
+    db.flush()
+    for disp in dispenses:
         db.delete(disp)
     # ChemicalUsage/YeastIssue/BatchMaterialNotUsed đều có FK THẬT tới batch_execution.batch_id
     # (xem models/process.py ChemicalUsage.batch_id, YeastIssue.batch_id; models/materials_ext.py
