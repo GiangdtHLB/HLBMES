@@ -6196,7 +6196,7 @@ VIEWS.quality = async function () {
       return;
     }
     modal(`<h3>Chỉ tiêu đã ghi — ${esc(p.label)}</h3>
-      <div class="tablewrap"><table>
+      <div class="tablewrap"><table id="t_qc_recorded">
         <thead><tr><th>Tham số</th><th>Giá trị</th><th>Giới hạn</th><th>KQ</th><th>Người ghi</th><th>Lúc</th></tr></thead>
         <tbody>${rows.map(r => { const pm = paramByCode[r.parameter];
           return `<tr><td>${esc(pm ? pm.name : r.parameter)}</td><td>${r.value_text ? esc(r.value_text) : (r.value ?? "—")} ${esc(r.unit || "")}</td>
@@ -6204,6 +6204,7 @@ VIEWS.quality = async function () {
           <td class="muted">${esc(r.recorded_by || "")}</td><td class="muted">${fmt(r.sampled_at || r.recorded_at)}</td></tr>`; }).join("") ||
           '<tr><td colspan=6 class="muted">Chưa có chỉ tiêu nào được ghi.</td></tr>'}</tbody>
       </table></div>`);
+    wirePaginate("t_qc_recorded", 50);
   });
   document.querySelectorAll("[data-navscope]").forEach(b => b.onclick = () => {
     const [scopeType, scopeId] = b.dataset.navscope.split("|");
