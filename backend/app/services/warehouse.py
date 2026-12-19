@@ -2355,7 +2355,14 @@ def update_request(db: Session, request_id: str, payload: dict, user: User) -> d
       "pending"; dòng đã fulfilled/rejected/cancelled thì chặn (đã khóa, giữ đúng lịch sử đã
       xử lý). Chỉ sửa GIÁ TRỊ dòng đã có — thêm/xóa hẳn 1 dòng dùng riêng add_request_line/
       delete_request_line bên dưới (yêu cầu người dùng 2026-09-23: "cho tôi sửa số lượng, hoặc
-      xóa hoặc thêm vật tư ... nếu vật tư đó chưa được xuất")."""
+      xóa hoặc thêm vật tư ... nếu vật tư đó chưa được xuất").
+
+    Đổi `requested_receipt_date` mà KHÔNG đồng thời sửa `lines` (payload không có "lines", hoặc
+    chỉ sửa 1 vài dòng) vẫn phải soát lại TẤT CẢ dòng đang "pending" SẴN CÓ của phiếu theo đúng
+    ngày MỚI — trước đây chỉ soát dòng nào xuất hiện trong `payload["lines"]`, bỏ sót các dòng
+    pending có sẵn không được nhắc tới trong lần sửa đó, nên có thể đổi ngày về SỚM HƠN khiến
+    các dòng pending đó vượt tồn tại đúng ngày mới mà không hề bị chặn (lỗ hổng phát hiện
+    2026-12-19, khi bàn tính năng admin_fix_request_receipt_date)."""
     require_perm(user, "warehouse.request")
     req = _get_request(db, request_id)
     if "requested_receipt_date" in payload:
@@ -2363,7 +2370,21 @@ def update_request(db: Session, request_id: str, payload: dict, user: User) -> d
             MaterialRequestLine.request_id == request_id)).scalars().all()
         if any(l.status == "fulfilled" for l in existing_lines):
             raise DomainError("Phiếu đã có vật tư được xuất — không thể sửa ngày đề nghị nhận kho nữa.")
-        req.requested_receipt_date = payload["requested_receipt_date"]
+        new_ts = payload["requested_receipt_date"]
+        edited_line_ids = {lu["line_id"] for lu in (payload.get("lines") or [])}
+        date_asof_cache: dict = {}
+        for l in existing_lines:
+            if l.status != "pending" or l.line_id in edited_line_ids:
+                continue  # không-pending: không có gì để soát; đang được sửa ở payload["lines"]: tự soát ở vòng lặp dưới với giá trị MỚI
+            on_hand = (_stock_at_company_as_of(db, l.material_id, new_ts, date_asof_cache) if new_ts is not None
+                      else _stock_at_company(db, l.material_id))
+            if l.quantity > on_hand:
+                mat = db.get(Material, l.material_id)
+                when = f" tính đến ngày đề nghị nhận kho mới {new_ts:%d/%m/%Y %H:%M}" if new_ts is not None else " hiện có"
+                raise DomainError(
+                    f"Đổi ngày sẽ làm dòng '{mat.code if mat else l.material_id}' (vị trí {l.seq + 1}) "
+                    f"vượt quá tồn kho công ty{when} ({on_hand} {l.uom}) — không thể sửa ngày.")
+        req.requested_receipt_date = new_ts
     ts = req.requested_receipt_date
     # Cache dùng chung — xem create_request (2026-10-01, audit hiệu năng).
     asof_cache: dict = {}
@@ -2738,35 +2759,44 @@ def fulfill_request_line(db: Session, request_id: str, line_id: str, user: User,
             "lot_id": results[-1]["lot_id"], "quantity": line.quantity, "location": results[-1]["location"]}
 
 
-def _min_lot_balance_since(db: Session, lot_id: str, since_ts) -> float:
-    """Tồn (as-of) THẤP NHẤT của `lot_id`, tại MỌI mốc sau `since_ts` cho tới hiện tại — dùng để
-    kiểm tra an toàn khi hoàn tác 1 giao dịch transfer backdate về `since_ts` (xem
-    undo_fulfill_line): nếu tồn từng tụt xuống THẤP HƠN số lượng đang hoàn tác ở 1 mốc GIỮA
-    `since_ts` và bây giờ (rồi phục hồi nhờ nhập/chuyển thêm sau đó), hoàn tác backdate vào đúng
+def _min_lot_balance_between(db: Session, lot_id: str, since_ts, until_ts=None) -> float:
+    """Tồn (as-of) THẤP NHẤT của `lot_id`, tại MỌI mốc SAU `since_ts` và KHÔNG QUÁ `until_ts`
+    (mặc định `until_ts=None` = không giới hạn, tính tới hiện tại) — dùng để kiểm tra an toàn khi
+    dời 1 giao dịch transfer từ mốc hiện tại VỀ `since_ts` (xem undo_fulfill_line,
+    admin_fix_request_receipt_date): nếu tồn từng tụt xuống THẤP HƠN số lượng đang dời ở 1 mốc
+    GIỮA `since_ts` và `until_ts` (rồi phục hồi nhờ nhập/chuyển thêm sau đó), dời ngày về đúng
     `since_ts` sẽ làm tồn as-of ở ĐÚNG mốc đó thành ÂM — đúng lớp lỗi "khai lùi ngày" đã phát
     hiện 2026-09-29 (audit 37 lượt hoàn tác dính lỗi tương tự, khác nguyên nhân gốc).
 
-    Lấy mốc kiểm tra từ MỌI sự kiện làm thay đổi tồn của lô này SAU `since_ts`: StockMovement
-    gắn trực tiếp `lot_id` (nhập/xuất/điều chỉnh/đổi vị trí nguyên dòng), lô này là NGUỒN của 1
-    lượt tách/gộp khác (GenealogyEdge split, tra qua StockMovement.movement_id của lượt đó —
-    mirror _lot_balances_as_of), hoặc lô này bị cấp liệu vào mẻ Nấu (GenealogyEdge consume, mốc
-    hiệu lực = batch.start_at, fallback event_time — mirror _nau_consume_as_of) — cộng thêm mốc
-    "bây giờ" để luôn kiểm tra cả tồn hiện tại.
+    Lấy mốc kiểm tra từ MỌI sự kiện làm thay đổi tồn của lô này trong khoảng (`since_ts`,
+    `until_ts`]: StockMovement gắn trực tiếp `lot_id` (nhập/xuất/điều chỉnh/đổi vị trí nguyên
+    dòng), lô này là NGUỒN của 1 lượt tách/gộp khác (GenealogyEdge split, tra qua
+    StockMovement.movement_id của lượt đó — mirror _lot_balances_as_of), hoặc lô này bị cấp liệu
+    vào mẻ Nấu (GenealogyEdge consume, mốc hiệu lực = batch.start_at, fallback event_time —
+    mirror _nau_consume_as_of) — cộng thêm mốc `until_ts` (hoặc "bây giờ" nếu không giới hạn) để
+    luôn kiểm tra cả tồn ở biên cuối.
 
     Gọi lại `_lot_balances_as_of` (dựng lại TOÀN BỘ sổ cái tới từng mốc) cho MỖI mốc ứng viên —
-    chấp nhận đánh đổi hiệu năng lấy ĐÚNG, vì đây là thao tác ADMIN hiếm khi dùng (hoàn tác 1
-    dòng đề nghị), không phải luồng chạy thường xuyên cần tối ưu như _lot_balances_as_of_bulk."""
+    chấp nhận đánh đổi hiệu năng lấy ĐÚNG, vì đây là thao tác ADMIN hiếm khi dùng (hoàn tác/sửa
+    ngày 1 dòng đề nghị), không phải luồng chạy thường xuyên cần tối ưu như
+    _lot_balances_as_of_bulk."""
     since_ts = _as_aware(since_ts)
-    candidates = {utcnow()}
-    for (ts,) in db.execute(select(StockMovement.ts).where(
-            StockMovement.lot_id == lot_id, StockMovement.ts > since_ts)):
+    until_ts = _as_aware(until_ts) if until_ts is not None else utcnow()
+    candidates = {since_ts, until_ts}
+    sm_stmt = select(StockMovement.ts).where(StockMovement.lot_id == lot_id, StockMovement.ts > since_ts)
+    if until_ts is not None:
+        sm_stmt = sm_stmt.where(StockMovement.ts <= until_ts)
+    for (ts,) in db.execute(sm_stmt):
         candidates.add(_as_aware(ts))
     split_movement_ids = [r[0] for r in db.execute(select(GenealogyEdge.movement_id).where(
         GenealogyEdge.from_id == lot_id, GenealogyEdge.relation == GenealogyRelation.SPLIT.value,
         GenealogyEdge.source_event == "transfer", GenealogyEdge.movement_id.isnot(None)))]
     if split_movement_ids:
-        for (ts,) in db.execute(select(StockMovement.ts).where(
-                StockMovement.movement_id.in_(split_movement_ids), StockMovement.ts > since_ts)):
+        split_stmt = select(StockMovement.ts).where(
+            StockMovement.movement_id.in_(split_movement_ids), StockMovement.ts > since_ts)
+        if until_ts is not None:
+            split_stmt = split_stmt.where(StockMovement.ts <= until_ts)
+        for (ts,) in db.execute(split_stmt):
             candidates.add(_as_aware(ts))
     consume_edges = db.execute(select(GenealogyEdge).where(
         GenealogyEdge.from_id == lot_id, GenealogyEdge.to_type == "batch",
@@ -2777,9 +2807,15 @@ def _min_lot_balance_since(db: Session, lot_id: str, since_ts) -> float:
             BatchExecution.batch_id, BatchExecution.start_at).where(BatchExecution.batch_id.in_(batch_ids))).all())
         for e in consume_edges:
             effective = _as_aware(start_at_by_batch.get(e.to_id) or e.event_time)
-            if effective > since_ts:
+            if since_ts < effective <= until_ts:
                 candidates.add(effective)
     return min(_lot_balances_as_of(db, ts)[0].get(lot_id, 0.0) for ts in candidates)
+
+
+def _min_lot_balance_since(db: Session, lot_id: str, since_ts) -> float:
+    """Tồn (as-of) THẤP NHẤT của `lot_id` kể từ `since_ts` tới hiện tại — xem
+    _min_lot_balance_between (trường hợp riêng, không giới hạn biên cuối)."""
+    return _min_lot_balance_between(db, lot_id, since_ts)
 
 
 def undo_fulfill_line(db: Session, request_id: str, line_id: str, user: User) -> dict:
@@ -2871,6 +2907,105 @@ def undo_fulfill_line(db: Session, request_id: str, line_id: str, user: User) ->
     record_audit(db, entity_type="material_request_line", entity_id=line.line_id, action="undo_fulfill", actor=user)
     db.commit()
     return _line_dict(db, line, req.requested_receipt_date)
+
+
+def admin_fix_request_receipt_date(db: Session, request_id: str, new_date, user: User) -> dict:
+    """ADMIN sửa "Ngày đề nghị nhận kho" của 1 phiếu NGAY CẢ KHI đã có dòng fulfilled —
+    update_request (dành cho người tạo đề nghị) chặn tuyệt đối việc này, vì sửa ngày sau khi đã
+    xuất sẽ làm header lệch khỏi `StockMovement.ts` đã ghi cứng cho các dòng đó. Hàm này tự động
+    hóa đúng quy trình kiểm tra + sửa tay qua SQL đã làm nhiều lần trước đây cho cùng 1 lớp lỗi
+    "ACE nhập nhầm ngày đề nghị nhận kho, muộn hơn thời điểm vật tư thực tế đã dùng" (xem
+    scripts/fix_2026-00052_backdated_transfers.sql, fix_2np04_2np10_backdated_transfers.sql,
+    fix_dn_20261027_0f5ab_backdated_date.sql — yêu cầu người dùng 2026-12-19).
+
+    Chỉ sửa khi TẤT CẢ kiểm tra dưới đây đều đạt — có dù chỉ 1 dòng/1 giao dịch không đạt thì từ
+    chối TOÀN BỘ, không sửa gì cả (không sửa nửa chừng):
+    1. Dòng CÒN pending: tồn tại Kho công ty của vật tư đó TÍNH ĐẾN ngày MỚI
+       (_stock_at_company_as_of) phải vẫn đủ cho số lượng đang đề nghị — mirror đúng kiểm tra
+       update_request đã có cho trường hợp tất cả còn pending, áp dụng cho MỌI dòng pending sẵn
+       có (không chỉ dòng được sửa).
+    2. Dòng ĐÃ fulfilled: với mỗi giao dịch transfer còn hiệu lực (chưa reversed, không phải bản
+       hoàn tác của giao dịch khác) —
+       - LÙI ngày sớm hơn (new < cũ): lô NGUỒN tại Kho công ty (cùng lot_year+lot_code+
+         material_id, không phải lô ở Kho phân xưởng) phải có tồn >= số lượng đã xuất, tại MỌI
+         thời điểm giữa ngày mới và ngày cũ (_min_lot_balance_between) — nếu không, đổi ngày sẽ
+         làm tồn kho công ty ở 1 mốc giữa đường thành ÂM.
+       - ĐẨY ngày muộn hơn (new > cũ): ngược lại, kiểm tra lô ĐÍCH tại Kho phân xưởng (mv.lot_id)
+         có tồn >= số lượng đã nhận tại MỌI thời điểm giữa ngày cũ và ngày mới — nếu không, đổi
+         ngày sẽ làm tồn kho phân xưởng ở 1 mốc giữa đường thành ÂM (vật tư đã bị dùng tiếp
+         trước khi "coi như" mới về kho theo ngày mới).
+
+    Sửa `ts` của TẤT CẢ giao dịch transfer liên quan CÙNG LÚC với `requested_receipt_date`, trong
+    1 transaction — để header và sổ cái luôn khớp nhau, không bao giờ để 1 bên đã sửa còn bên kia
+    chưa (đúng lớp lỗi "khai lùi ngày" nếu chỉ sửa header mà quên sổ cái, hoặc ngược lại)."""
+    require_role(user, Role.ADMIN)
+    req = _get_request(db, request_id)
+    if req.requested_receipt_date is None:
+        raise DomainError("Phiếu chưa có 'Ngày đề nghị nhận kho' để sửa.")
+    new_ts = _as_aware(new_date)
+    old_ts = _as_aware(req.requested_receipt_date)
+    if new_ts == old_ts:
+        raise DomainError("Ngày mới trùng ngày hiện tại, không có gì để sửa.")
+    window_start, window_end = (new_ts, old_ts) if new_ts < old_ts else (old_ts, new_ts)
+    lines = db.execute(select(MaterialRequestLine).where(
+        MaterialRequestLine.request_id == request_id)).scalars().all()
+
+    # 1) Dòng còn pending — soát lại tồn công ty TẠI ngày mới (mọi dòng, không chỉ dòng nào đó).
+    asof_cache: dict = {}
+    for line in lines:
+        if line.status != "pending":
+            continue
+        on_hand = _stock_at_company_as_of(db, line.material_id, new_ts, asof_cache)
+        if line.quantity > on_hand:
+            mat = db.get(Material, line.material_id)
+            raise DomainError(
+                f"Dòng '{mat.code if mat else line.material_id}' (vị trí {line.seq + 1}, đang pending) "
+                f"cần {line.quantity} {line.uom}, nhưng tồn kho công ty tính đến ngày mới "
+                f"({new_ts:%d/%m/%Y %H:%M}) chỉ còn {on_hand} {line.uom} — không thể sửa ngày.")
+
+    # 2) Dòng đã fulfilled — soát từng giao dịch transfer còn hiệu lực.
+    line_ids = [l.line_id for l in lines]
+    moves = (db.execute(select(StockMovement).where(
+        StockMovement.request_line_id.in_(line_ids), StockMovement.movement_type == "transfer",
+        StockMovement.mode == "xuat_theo_de_nghi", StockMovement.reversed == False,
+        StockMovement.reversal_of.is_(None),
+    )).scalars().all() if line_ids else [])
+
+    for mv in moves:
+        if new_ts < old_ts:
+            dest_lot = db.get(MaterialLot, mv.lot_id)
+            if dest_lot is None:
+                raise DomainError(f"Không tìm thấy lô đích của giao dịch (lô {mv.lot_code}) — dừng lại, không sửa.")
+            candidate_lots = db.execute(select(MaterialLot).where(
+                MaterialLot.lot_year == dest_lot.lot_year, MaterialLot.lot_code == mv.lot_code,
+                MaterialLot.material_id == mv.material_id)).scalars().all()
+            source_lot = next((l for l in candidate_lots if not _is_workshop_location(l.location)), None)
+            if source_lot is None:
+                raise DomainError(f"Không tìm thấy lô nguồn tại Kho công ty của lô {mv.lot_code} — "
+                                  "không thể xác nhận an toàn, dừng lại, không sửa.")
+            min_balance = _min_lot_balance_between(db, source_lot.lot_id, window_start, window_end)
+            if min_balance < mv.quantity - 1e-6:
+                raise DomainError(
+                    f"Lô {mv.lot_code} (nguồn, Kho công ty) chỉ còn {min_balance} {mv.uom} ở 1 thời điểm "
+                    f"giữa ngày mới và ngày cũ, thấp hơn {mv.quantity} {mv.uom} đã xuất cho dòng này — "
+                    "sửa ngày sẽ làm tồn kho công ty tại thời điểm đó bị âm, không thể sửa.")
+        else:
+            min_balance = _min_lot_balance_between(db, mv.lot_id, window_start, window_end)
+            if min_balance < mv.quantity - 1e-6:
+                raise DomainError(
+                    f"Lô {mv.lot_code} (đích, Kho phân xưởng) chỉ còn {min_balance} {mv.uom} ở 1 thời "
+                    f"điểm giữa ngày cũ và ngày mới, thấp hơn {mv.quantity} {mv.uom} đã nhận cho dòng "
+                    "này — sửa ngày sẽ làm tồn kho phân xưởng tại thời điểm đó bị âm, không thể sửa.")
+
+    # Mọi kiểm tra đều đạt — thực sự sửa, cùng 1 transaction.
+    for mv in moves:
+        mv.ts = new_ts
+    req.requested_receipt_date = new_ts
+    record_audit(db, entity_type="material_request", entity_id=req.request_id, action="admin_fix_receipt_date",
+                actor=user, after={"old_date": old_ts.isoformat(), "new_date": new_ts.isoformat(),
+                                   "movements_fixed": [m.movement_id for m in moves]})
+    db.commit()
+    return _request_dict(db, req, lines)
 
 
 def fulfill_all_lines(db: Session, request_id: str, user: User,

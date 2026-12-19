@@ -1258,6 +1258,10 @@ class RequestFulfillAllIn(BaseModel):
     reasons: dict[str, str] = {}
 
 
+class RequestAdminFixReceiptDateIn(BaseModel):
+    new_date: datetime
+
+
 class TransferPxRequestIn(BaseModel):
     lot_id: str
     quantity: float

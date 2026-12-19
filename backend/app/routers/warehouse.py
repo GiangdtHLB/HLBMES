@@ -24,6 +24,7 @@ from ..schemas import (
     MaterialRequestUpdateIn,
     ReceiptIn,
     ReceiptUpdateIn,
+    RequestAdminFixReceiptDateIn,
     RequestFulfillAllIn,
     RequestFulfillIn,
     RequestRejectIn,
@@ -281,6 +282,12 @@ def cancel_request(request_id: str, db: Session = Depends(get_db), user: User = 
 def undo_fulfill_line(request_id: str, line_id: str, db: Session = Depends(get_db),
                       user: User = Depends(get_current_user)):
     return svc.undo_fulfill_line(db, request_id, line_id, user)
+
+
+@router.post("/requests/{request_id}/admin-fix-receipt-date")
+def admin_fix_request_receipt_date(request_id: str, payload: RequestAdminFixReceiptDateIn,
+                                   db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return svc.admin_fix_request_receipt_date(db, request_id, payload.new_date, user)
 
 
 # ---- Điều chuyển kho công ty, chiều 1: Kho phân xưởng → Kho công ty (duyệt trước khi chuyển) ----

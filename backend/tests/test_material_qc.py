@@ -1162,3 +1162,113 @@ def test_delete_qc_parameter_blocked_when_assigned_to_group(client, admin_h):
 
     r = client.delete(f"/api/qc/parameters/{param_id}", headers=admin_h)
     assert r.status_code == 409, r.text
+
+
+def test_admin_fix_receipt_date_backdates_fulfilled_movement_when_source_lot_existed(
+        client, admin_h, thukho_h, vanhanh_h):
+    """ADMIN sửa 'Ngày đề nghị nhận kho' NGAY CẢ KHI đã fulfilled — mirror đúng case thực tế
+    phiếu DN-20261027-0F5AB (2026-12-19): ACE nhập nhầm ngày (ghi muộn hơn thực tế), lô nguồn
+    đã có từ sớm hơn -> đổi về ngày thật phải thành công, và StockMovement.ts phải đổi theo."""
+    now = datetime.now(timezone.utc)
+    t_minus_10 = now - timedelta(days=10)
+    t_minus_5 = now - timedelta(days=5)
+    t_minus_2 = now - timedelta(days=2)
+
+    mat_id = _create_material(client, admin_h, "ADMFIX-OK")
+    rc = client.post("/api/warehouse/receive", headers=thukho_h,
+                     json={"lot_code": "LOT-ADMFIX-OK", "material_id": mat_id, "quantity": 50, "uom": "kg",
+                           "received_at": t_minus_10.isoformat()})
+    assert rc.status_code == 200, rc.text
+
+    # Phiếu ghi NHẦM ngày = t_minus_2 (sau khi lô đã có từ t_minus_10 rất lâu).
+    req = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                      json={"lines": [{"material_id": mat_id, "quantity": 20}],
+                           "requested_receipt_date": t_minus_2.isoformat()})
+    assert req.status_code == 201, req.text
+    request_id, line_id = req.json()["request_id"], req.json()["lines"][0]["line_id"]
+    lot_id = rc.json()["lot_id"]
+    ful = client.post(f"/api/warehouse/requests/{request_id}/lines/{line_id}/fulfill",
+                      headers=thukho_h, json={"lot_id": lot_id, "quantity": 20})
+    assert ful.status_code == 200, ful.text
+
+    # Sửa về ngày THẬT (t_minus_5) — giữa lúc lô có hàng (t_minus_10) và ngày ghi sai (t_minus_2)
+    # -> phải thành công.
+    fix = client.post(f"/api/warehouse/requests/{request_id}/admin-fix-receipt-date",
+                      headers=admin_h, json={"new_date": t_minus_5.isoformat()})
+    assert fix.status_code == 200, fix.text
+    assert fix.json()["requested_receipt_date"][:19] == t_minus_5.isoformat()[:19]
+
+    db = SessionLocal()
+    try:
+        from sqlalchemy import select
+        from app.models.warehouse import StockMovement
+        mv = db.execute(select(StockMovement).where(
+            StockMovement.request_line_id == line_id, StockMovement.movement_type == "transfer")).scalars().first()
+        assert mv.ts.replace(tzinfo=timezone.utc).isoformat()[:19] == t_minus_5.isoformat()[:19]
+    finally:
+        db.close()
+
+
+def test_admin_fix_receipt_date_rejected_when_source_lot_not_yet_received(client, admin_h, thukho_h, vanhanh_h):
+    """Lùi ngày về TRƯỚC CẢ lúc lô nguồn thực sự nhập kho -> phải từ chối, không sửa gì cả
+    (header lẫn StockMovement.ts đều phải GIỮ NGUYÊN, không sửa nửa chừng)."""
+    now = datetime.now(timezone.utc)
+    t_minus_10 = now - timedelta(days=10)
+    t_minus_14 = now - timedelta(days=14)
+    t_minus_2 = now - timedelta(days=2)
+
+    mat_id = _create_material(client, admin_h, "ADMFIX-REJ")
+    rc = client.post("/api/warehouse/receive", headers=thukho_h,
+                     json={"lot_code": "LOT-ADMFIX-REJ", "material_id": mat_id, "quantity": 50, "uom": "kg",
+                           "received_at": t_minus_10.isoformat()})
+    assert rc.status_code == 200, rc.text
+    req = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                      json={"lines": [{"material_id": mat_id, "quantity": 20}],
+                           "requested_receipt_date": t_minus_2.isoformat()})
+    request_id, line_id = req.json()["request_id"], req.json()["lines"][0]["line_id"]
+    lot_id = rc.json()["lot_id"]
+    ful = client.post(f"/api/warehouse/requests/{request_id}/lines/{line_id}/fulfill",
+                      headers=thukho_h, json={"lot_id": lot_id, "quantity": 20})
+    assert ful.status_code == 200, ful.text
+
+    # t_minus_14 TRƯỚC CẢ lúc lô nguồn nhập kho (t_minus_10) -> phải bị chặn.
+    fix = client.post(f"/api/warehouse/requests/{request_id}/admin-fix-receipt-date",
+                      headers=admin_h, json={"new_date": t_minus_14.isoformat()})
+    assert fix.status_code == 409, fix.text
+
+    # Xác nhận KHÔNG sửa gì — header vẫn giữ ngày cũ.
+    req_after = next(r for r in client.get("/api/warehouse/requests", headers=thukho_h).json()
+                     if r["request_id"] == request_id)
+    assert req_after["requested_receipt_date"][:19] == t_minus_2.isoformat()[:19]
+
+
+def test_update_request_date_rechecks_existing_pending_lines_not_in_payload(
+        client, admin_h, thukho_h, vanhanh_h):
+    """Lỗ hổng phát hiện 2026-12-19: sửa 'Ngày đề nghị nhận kho' mà KHÔNG đồng thời sửa `lines`
+    vẫn phải soát lại dòng pending CÓ SẴN theo ngày MỚI — nếu không, có thể đổi ngày về SỚM HƠN
+    khiến dòng pending vượt tồn tại đúng ngày đó mà không hề bị chặn."""
+    now = datetime.now(timezone.utc)
+    t_minus_10 = now - timedelta(days=10)
+    t_minus_1 = now - timedelta(days=1)
+
+    mat_id = _create_material(client, admin_h, "ADMFIX-PEND")
+    # Chỉ đủ 20kg tính đến t_minus_10 (lô nhập đúng lúc đó) — tới "bây giờ" dù có nhiều hơn,
+    # as-of tại t_minus_10 vẫn chỉ 20kg.
+    rc = client.post("/api/warehouse/receive", headers=thukho_h,
+                     json={"lot_code": "LOT-ADMFIX-PEND", "material_id": mat_id, "quantity": 20, "uom": "kg",
+                           "received_at": t_minus_10.isoformat()})
+    assert rc.status_code == 200, rc.text
+
+    # Phiếu đề nghị 20kg (đủ tại t_minus_1, vì lô 20kg đã có từ t_minus_10) — còn pending.
+    req = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                      json={"lines": [{"material_id": mat_id, "quantity": 20}],
+                           "requested_receipt_date": t_minus_1.isoformat()})
+    assert req.status_code == 201, req.text
+    request_id = req.json()["request_id"]
+
+    # Đổi ngày về SỚM HƠN lúc lô nhập kho (t_minus_10 trừ thêm 1 ngày) -> tồn tại đúng ngày đó = 0
+    # -> phải bị chặn, dù payload KHÔNG hề đụng tới `lines`.
+    bad_date = t_minus_10 - timedelta(days=1)
+    upd = client.put(f"/api/warehouse/requests/{request_id}", headers=vanhanh_h,
+                     json={"requested_receipt_date": bad_date.isoformat()})
+    assert upd.status_code == 409, upd.text
