@@ -545,6 +545,10 @@ def test_undo_fulfill_line_success(client, admin_h, thukho_h, vanhanh_h):
 
 
 def test_undo_fulfill_line_blocked_when_consumed(client, admin_h, thukho_h, vanhanh_h):
+    """Lô đã bị tiêu thụ HẾT (không còn đủ tồn để trả lại) — vẫn phải chặn hoàn tác, dù dùng cách
+    kiểm tra mới (so sánh số lượng thay vì chỉ hỏi "có cạnh consume nào không", xem
+    services/warehouse.py::undo_fulfill_line, yêu cầu người dùng 2026-12-19: hễ còn ĐỦ tồn thì
+    cho hoàn tác, vì vật tư cùng mã lô coi như thay thế lẫn nhau — xem test kế tiếp)."""
     mat_id = _create_material(client, admin_h, "UNDO-BLOCK")
     rc = client.post("/api/warehouse/receive", headers=thukho_h,
                      json={"lot_code": "LOT-UNDO-BLOCK", "material_id": mat_id, "quantity": 50, "uom": "kg"})
@@ -561,18 +565,90 @@ def test_undo_fulfill_line_blocked_when_consumed(client, admin_h, thukho_h, vanh
     fulfilled_lot_id = next(l for l in client.get("/api/warehouse/requests", headers=thukho_h).json()
                            if l["request_id"] == request_id)["lines"][0]["fulfilled_lot_id"]
 
-    # Giả lập lô đã được dùng cho mẻ sản xuất (genealogy consume edge) — tái dùng bảng
-    # có sẵn thay vì dựng toàn bộ pipeline work-order/recipe/batch chỉ để test cờ chặn.
+    # Giả lập lô đã được dùng HẾT cho mẻ sản xuất (genealogy consume edge + trừ thẳng tồn, mirror
+    # đúng cách dispense/consume thật sự trừ MaterialLot.quantity) — tái dùng bảng có sẵn thay vì
+    # dựng toàn bộ pipeline work-order/recipe/batch chỉ để test cờ chặn. Tồn còn lại = 0 < 20 cần
+    # hoàn tác -> vẫn phải chặn theo cách kiểm tra mới.
     db = SessionLocal()
     try:
         db.add(GenealogyEdge(from_type="lot", from_id=fulfilled_lot_id, to_type="batch", to_id="fake-batch",
                              relation="consume", quantity=20, uom="kg"))
+        lot = db.get(MaterialLot, fulfilled_lot_id)
+        lot.quantity = 0
         db.commit()
     finally:
         db.close()
 
     undo = client.post(f"/api/warehouse/requests/{request_id}/lines/{line_id}/undo-fulfill", headers=admin_h)
     assert undo.status_code == 409, undo.text
+
+
+def test_undo_fulfill_line_allowed_when_partially_consumed(client, admin_h, thukho_h, vanhanh_h):
+    """Lô ở Kho phân xưởng được GỘP từ 2 lượt chuyển (mirror đúng case thực tế 2026-12-19: lô
+    TONDAU_1NC05_011226/phiếu DN-20261218-853A6 — 5 lượt chuyển khác nhau gộp vào CÙNG 1 dòng,
+    chỉ 1 trong số đó bị tiêu thụ một phần, nhưng vẫn bị chặn hoàn tác TUYỆT ĐỐI dù tồn thật còn
+    dư nhiều hơn số đang hoàn tác). Dòng B hoàn tác (20kg) phải được phép, vì sau khi gộp với
+    dòng A (15kg) rồi trừ đi phần đã tiêu thụ (10kg), tồn còn lại (25kg) vẫn >= 20kg."""
+    mat_id = _create_material(client, admin_h, "UNDO-PARTIAL")
+    rc = client.post("/api/warehouse/receive", headers=thukho_h,
+                     json={"lot_code": "LOT-UNDO-PARTIAL", "material_id": mat_id, "quantity": 50, "uom": "kg"})
+    lot_id = rc.json()["lot_id"]
+
+    # Dòng A (15kg) — chuyển TRƯỚC, tạo lô tách mới ở Kho phân xưởng (chưa có dòng nào cùng mã ở
+    # đó để gộp vào).
+    req_a = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                       json={"lines": [{"material_id": mat_id, "quantity": 15}]})
+    line_a_id = req_a.json()["lines"][0]["line_id"]
+    ful_a = client.post(f"/api/warehouse/requests/{req_a.json()['request_id']}/lines/{line_a_id}/fulfill",
+                        headers=thukho_h, json={"lot_id": lot_id, "quantity": 15})
+    assert ful_a.status_code == 200, ful_a.text
+
+    # Dòng B (20kg, sẽ hoàn tác) — chuyển SAU, GỘP vào đúng lô dòng A vừa tạo ở Kho phân xưởng
+    # (_transfer_lot: đã có dòng cùng mã lô ở kho đích -> cộng dồn, không tách lô mới).
+    req_b = client.post("/api/warehouse/requests", headers=vanhanh_h,
+                       json={"lines": [{"material_id": mat_id, "quantity": 20}]})
+    request_id, line_id = req_b.json()["request_id"], req_b.json()["lines"][0]["line_id"]
+    ful_b = client.post(f"/api/warehouse/requests/{request_id}/lines/{line_id}/fulfill",
+                        headers=thukho_h, json={"lot_id": lot_id, "quantity": 20})
+    assert ful_b.status_code == 200, ful_b.text
+    fulfilled_lot_id = next(l for l in client.get("/api/warehouse/requests", headers=thukho_h).json()
+                           if l["request_id"] == request_id)["lines"][0]["fulfilled_lot_id"]
+    # Xác nhận đúng đã gộp vào lô dòng A (không tách lô thứ 3).
+    lots_mid = client.get("/api/lots", headers=thukho_h).json()
+    merged_lot = next(l for l in lots_mid if l["lot_id"] == fulfilled_lot_id)
+    assert merged_lot["quantity"] == 35  # 15 (dòng A) + 20 (dòng B)
+
+    # Tiêu thụ 10kg cho 1 mẻ sản xuất (genealogy consume edge + trừ thẳng tồn, mirror đúng cách
+    # dispense/consume thật sự trừ MaterialLot.quantity) — tồn còn lại 35 - 10 = 25kg, vẫn >= 20kg
+    # cần hoàn tác cho dòng B.
+    db = SessionLocal()
+    try:
+        db.add(GenealogyEdge(from_type="lot", from_id=fulfilled_lot_id, to_type="batch", to_id="fake-batch",
+                             relation="consume", quantity=10, uom="kg"))
+        lot = db.get(MaterialLot, fulfilled_lot_id)
+        lot.quantity = 25
+        db.commit()
+    finally:
+        db.close()
+
+    undo = client.post(f"/api/warehouse/requests/{request_id}/lines/{line_id}/undo-fulfill", headers=admin_h)
+    assert undo.status_code == 200, undo.text
+    assert undo.json()["status"] == "pending"
+
+    # Trả 20kg về Kho công ty (gộp vào lô gốc còn lại 50-15-20=15kg -> 35kg); lô gộp ở Kho phân
+    # xưởng còn lại 25-20=5kg (vẫn còn 15kg của dòng A + đã trừ 10kg tiêu thụ, chưa đụng tới).
+    lots = client.get("/api/lots", headers=thukho_h).json()
+    original_lot = next(l for l in lots if l["lot_id"] == lot_id)
+    returned_lot = next(l for l in lots if l["lot_id"] == fulfilled_lot_id)
+    assert original_lot["location"] == "Kho công ty"
+    assert original_lot["quantity"] == 35
+    assert returned_lot["quantity"] == 5
+
+    # Dòng A (15kg, CHƯA hoàn tác) vẫn không đụng gì — không thể hoàn tác thêm 1 lần nữa cho
+    # dòng B (đã reversed), nhưng dòng A giờ sẽ bị chặn vì tồn chỉ còn 5kg < 15kg cần hoàn tác.
+    undo_a = client.post(f"/api/warehouse/requests/{req_a.json()['request_id']}/lines/{line_a_id}/undo-fulfill",
+                        headers=admin_h)
+    assert undo_a.status_code == 409, undo_a.text
 
 
 def test_transfer_px_request_blocked_when_not_at_workshop(client, admin_h, thukho_h, vanhanh_h):

@@ -2738,13 +2738,76 @@ def fulfill_request_line(db: Session, request_id: str, line_id: str, user: User,
             "lot_id": results[-1]["lot_id"], "quantity": line.quantity, "location": results[-1]["location"]}
 
 
+def _min_lot_balance_since(db: Session, lot_id: str, since_ts) -> float:
+    """Tồn (as-of) THẤP NHẤT của `lot_id`, tại MỌI mốc sau `since_ts` cho tới hiện tại — dùng để
+    kiểm tra an toàn khi hoàn tác 1 giao dịch transfer backdate về `since_ts` (xem
+    undo_fulfill_line): nếu tồn từng tụt xuống THẤP HƠN số lượng đang hoàn tác ở 1 mốc GIỮA
+    `since_ts` và bây giờ (rồi phục hồi nhờ nhập/chuyển thêm sau đó), hoàn tác backdate vào đúng
+    `since_ts` sẽ làm tồn as-of ở ĐÚNG mốc đó thành ÂM — đúng lớp lỗi "khai lùi ngày" đã phát
+    hiện 2026-09-29 (audit 37 lượt hoàn tác dính lỗi tương tự, khác nguyên nhân gốc).
+
+    Lấy mốc kiểm tra từ MỌI sự kiện làm thay đổi tồn của lô này SAU `since_ts`: StockMovement
+    gắn trực tiếp `lot_id` (nhập/xuất/điều chỉnh/đổi vị trí nguyên dòng), lô này là NGUỒN của 1
+    lượt tách/gộp khác (GenealogyEdge split, tra qua StockMovement.movement_id của lượt đó —
+    mirror _lot_balances_as_of), hoặc lô này bị cấp liệu vào mẻ Nấu (GenealogyEdge consume, mốc
+    hiệu lực = batch.start_at, fallback event_time — mirror _nau_consume_as_of) — cộng thêm mốc
+    "bây giờ" để luôn kiểm tra cả tồn hiện tại.
+
+    Gọi lại `_lot_balances_as_of` (dựng lại TOÀN BỘ sổ cái tới từng mốc) cho MỖI mốc ứng viên —
+    chấp nhận đánh đổi hiệu năng lấy ĐÚNG, vì đây là thao tác ADMIN hiếm khi dùng (hoàn tác 1
+    dòng đề nghị), không phải luồng chạy thường xuyên cần tối ưu như _lot_balances_as_of_bulk."""
+    since_ts = _as_aware(since_ts)
+    candidates = {utcnow()}
+    for (ts,) in db.execute(select(StockMovement.ts).where(
+            StockMovement.lot_id == lot_id, StockMovement.ts > since_ts)):
+        candidates.add(_as_aware(ts))
+    split_movement_ids = [r[0] for r in db.execute(select(GenealogyEdge.movement_id).where(
+        GenealogyEdge.from_id == lot_id, GenealogyEdge.relation == GenealogyRelation.SPLIT.value,
+        GenealogyEdge.source_event == "transfer", GenealogyEdge.movement_id.isnot(None)))]
+    if split_movement_ids:
+        for (ts,) in db.execute(select(StockMovement.ts).where(
+                StockMovement.movement_id.in_(split_movement_ids), StockMovement.ts > since_ts)):
+            candidates.add(_as_aware(ts))
+    consume_edges = db.execute(select(GenealogyEdge).where(
+        GenealogyEdge.from_id == lot_id, GenealogyEdge.to_type == "batch",
+        GenealogyEdge.relation == GenealogyRelation.CONSUME.value)).scalars().all()
+    if consume_edges:
+        batch_ids = list({e.to_id for e in consume_edges})
+        start_at_by_batch = dict(db.execute(select(
+            BatchExecution.batch_id, BatchExecution.start_at).where(BatchExecution.batch_id.in_(batch_ids))).all())
+        for e in consume_edges:
+            effective = _as_aware(start_at_by_batch.get(e.to_id) or e.event_time)
+            if effective > since_ts:
+                candidates.add(effective)
+    return min(_lot_balances_as_of(db, ts)[0].get(lot_id, 0.0) for ts in candidates)
+
+
 def undo_fulfill_line(db: Session, request_id: str, line_id: str, user: User) -> dict:
     """Hoàn tác 1 dòng đã fulfilled: chuyển lô về lại Kho công ty + đưa dòng về `pending`.
-    Chỉ cho phép khi lô CHƯA từng được tiêu thụ (consume) cho mẻ nào — tái dùng bảng
-    genealogy có sẵn để tự kiểm tra, không cần thủ kho tự xác nhận. Xuất theo đề nghị coi
-    như khóa lại sau khi fulfilled, chỉ ADMIN mới hoàn tác được (mirror đúng quy ước đã áp
-    dụng cho hoàn tác Điều chuyển/Xuất sang ngang — xem undo_transfer_px_request/
-    undo_sang_ngang), không phải thủ kho thường (warehouse.issue) như lúc fulfill.
+    Cho phép ngay cả khi lô ĐÃ bị tiêu thụ (consume) một phần cho mẻ sản xuất — vì 1 khi đã
+    GỘP CHUNG cùng mã lô ở kho đích (_transfer_lot: "không sinh mã lô mới khi tách/gộp, chỉ
+    cộng dồn"), vật tư cùng mã lô coi như THAY THẾ LẪN NHAU HOÀN TOÀN (fungible); không cần biết
+    CHÍNH XÁC phần "chưa dùng" thuộc lượt chuyển nào trong số nhiều lượt đã gộp vào cùng 1 dòng,
+    chỉ cần lô hiện còn ĐỦ SỐ LƯỢNG để trả lại (tồn hiện tại >= mv.quantity) là an toàn — trước
+    đây chặn TUYỆT ĐỐI hễ có BẤT KỲ cạnh consume nào trên lô, dù chỉ dùng 1 kg/300 kg (yêu cầu
+    người dùng 2026-12-19, phát hiện qua case lô TONDAU_1NC05_011226/phiếu DN-20261218-853A6 bị
+    chặn hoàn tác oan dù tồn thật vẫn còn dư nhiều hơn cả số đang hoàn tác).
+
+    Có 2 lớp kiểm tra (xem vòng lặp validate bên dưới):
+    1. Tồn HIỆN TẠI của lô >= số lượng đang hoàn tác — nếu không đủ, từ chối ngay (không đủ vật
+       tư thật để trả lại, bất kể ai đã dùng bao nhiêu).
+    2. Tồn as-of THẤP NHẤT kể từ `mv.ts` (mốc backdate của giao dịch hoàn tác) tới bây giờ cũng
+       phải >= số lượng đang hoàn tác (`_min_lot_balance_since`) — vì hoàn tác backdate về đúng
+       `mv.ts` (để cặp xuất/hoàn trả triệt tiêu nhau khi dựng lại tồn as-of, xem comment ở
+       `_transfer_lot(..., ts=mv.ts, ...)` bên dưới) sẽ trừ lùi tồn tại MỌI mốc TỪ `mv.ts` trở
+       đi — nếu tồn từng tụt xuống thấp hơn số đang hoàn tác ở 1 mốc giữa chừng rồi mới phục hồi
+       (nhập/chuyển thêm sau đó), hoàn tác sẽ làm tồn as-of ở đúng mốc đó thành ÂM, dù tồn HIỆN
+       TẠI vẫn đủ — đúng lớp lỗi "khai lùi ngày" đã phát hiện 2026-09-29.
+
+    Xuất theo đề nghị coi như khóa lại sau khi fulfilled, chỉ ADMIN mới hoàn tác được (mirror
+    đúng quy ước đã áp dụng cho hoàn tác Điều chuyển/Xuất sang ngang — xem
+    undo_transfer_px_request/undo_sang_ngang), không phải thủ kho thường (warehouse.issue) như
+    lúc fulfill.
 
     Hoàn tác TỪNG LÔ đã thực sự dùng (tra qua StockMovement.request_line_id, xem
     fulfill_all_lines) — không chỉ mỗi line.fulfilled_lot_id/fulfilled_qty (bản cũ, chỉ đúng
@@ -2764,12 +2827,17 @@ def undo_fulfill_line(db: Session, request_id: str, line_id: str, user: User) ->
     for mv in moves:
         if mv.reversed:
             continue
-        consumed = db.execute(
-            select(GenealogyEdge).where(GenealogyEdge.from_id == mv.lot_id,
-                                        GenealogyEdge.relation == GenealogyRelation.CONSUME.value)
-        ).scalars().first()
-        if consumed:
-            raise DomainError(f"Lô {mv.lot_code} đã được dùng cho mẻ sản xuất, không thể hoàn tác.")
+        lot = db.get(MaterialLot, mv.lot_id)
+        current_qty = lot.quantity if lot else 0.0
+        if current_qty < mv.quantity - 1e-6:
+            raise DomainError(f"Lô {mv.lot_code} hiện chỉ còn {current_qty} {mv.uom} (đã dùng bớt cho "
+                              f"mẻ sản xuất/chuyển đi nơi khác), không đủ {mv.quantity} {mv.uom} để hoàn tác.")
+        min_balance = _min_lot_balance_since(db, mv.lot_id, mv.ts)
+        if min_balance < mv.quantity - 1e-6:
+            raise DomainError(f"Lô {mv.lot_code} từng tụt xuống còn {min_balance} {mv.uom} ở 1 thời điểm "
+                              f"sau khi xuất (trước khi được nhập/chuyển thêm về sau), thấp hơn "
+                              f"{mv.quantity} {mv.uom} cần hoàn tác — hoàn tác sẽ làm tồn kho tại đúng "
+                              f"thời điểm đó bị âm, không thể hoàn tác.")
     for mv in moves:
         # Bỏ qua giao dịch ĐÃ hoàn tác trước đó (mv.reversed) — trước đây hàm này không bao giờ
         # đánh dấu lại `reversed` sau khi hoàn tác xong, nên 1 dòng từng được hoàn tác RỒI fulfill
